@@ -1,0 +1,61 @@
+{
+    "name":  "wifi-app-backend",
+    "version":  "0.1.0",
+    "description":  "Secure ISP customer and billing API",
+    "main":  "dist/server.js",
+    "scripts":  {
+                    "dev":  "tsx watch src/server.ts",
+                    "build":  "tsc -p tsconfig.json",
+                    "start":  "node dist/src/server.js",
+                    "test":  "vitest run --reporter=verbose",
+                    "lint":  "eslint src tests scripts",
+                    "typecheck":  "tsc -p tsconfig.json --noEmit",
+                    "setup:dev":  "tsx scripts/setup-dev.ts",
+                    "db:dev":  "tsx scripts/dev-db.ts",
+                    "provision:owner":  "tsx scripts/provision-owner.ts",
+                    "test:unit":  "vitest run tests/auth.test.ts --reporter=verbose",
+                    "test:integration":  "vitest run tests/integration.test.ts --reporter=verbose",
+                    "backup:create":  "tsx scripts/backup.ts create",
+                    "backup:verify":  "tsx scripts/backup.ts verify",
+                    "backup:restore-test":  "tsx scripts/backup.ts restore-test"
+                },
+    "keywords":  [
+
+                 ],
+    "author":  "",
+    "license":  "ISC",
+    "type":  "commonjs",
+    "dependencies":  {
+                         "argon2":  "^0.45.2",
+                         "cors":  "^2.8.6",
+                         "dotenv":  "^18.0.10",
+                         "express":  "^5.3.0",
+                         "express-rate-limit":  "^8.7.5",
+                         "helmet":  "^8.3.0",
+                         "jsonwebtoken":  "^9.0.3",
+                         "mongoose":  "^9.13.1",
+                         "otplib":  "^13.6.0",
+                         "pino":  "^10.4.0",
+                         "pino-http":  "^11.0.0",
+                         "sharp":  "^0.35.6",
+                         "zod":  "^4.6.7"
+                     },
+    "devDependencies":  {
+                            "@eslint/js":  "^10.0.1",
+                            "@types/cors":  "^2.8.19",
+                            "@types/express":  "^5.0.6",
+                            "@types/jsonwebtoken":  "^9.0.10",
+                            "@types/node":  "^26.6.11",
+                            "@types/supertest":  "^7.2.1",
+                            "eslint":  "^10.16.0",
+                            "mongodb-memory-server":  "^11.4.0",
+                            "supertest":  "^7.3.2",
+                            "tsx":  "^4.23.15",
+                            "typescript":  "^6.0.3",
+                            "typescript-eslint":  "^8.74.0",
+                            "vitest":  "^5.1.2"
+                        },
+    "engines":  {
+                    "node":  "\u003e=24.0.0 \u003c25"
+                }
+}
