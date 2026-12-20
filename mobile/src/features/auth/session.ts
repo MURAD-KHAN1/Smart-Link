@@ -31,6 +31,13 @@ export class SessionManager {
   private storageQueue: Promise<void> = Promise.resolve();
   private restorePromise: Promise<void> | null = null;
   requestPasswordVerification: (() => Promise<void>) | null = null;
+  requestMfaVerification: (() => Promise<void>) | null = null;
+  private reauthentication(error: unknown, path: string) {
+    if (statusOf(error) !== 403 || typeof error !== 'object' || !error || !('code' in error)) return null;
+    if (error.code === 'PASSWORD_REAUTH_REQUIRED' && path !== '/auth/verify-password') return this.requestPasswordVerification;
+    if (error.code === 'MFA_REAUTH_REQUIRED' && !path.startsWith('/auth/mfa/')) return this.requestMfaVerification;
+    return null;
+  }
   private readonly api: ApiRequest;
   private readonly storage: TokenStorage;
 
@@ -157,8 +164,9 @@ export class SessionManager {
       return result;
     } catch (error) {
       this.assertCurrent(generation);
-      if (statusOf(error) === 403 && typeof error === 'object' && error !== null && 'code' in error && error.code === 'PASSWORD_REAUTH_REQUIRED' && this.requestPasswordVerification && path !== '/auth/verify-password') {
-        await this.requestPasswordVerification();
+      const verify = this.reauthentication(error, path);
+      if (verify) {
+        await verify();
         this.assertCurrent(generation);
         const result = await this.api<T>(path, { ...options, accessToken: this.accessToken! }); this.assertCurrent(generation); return result;
       }
@@ -171,7 +179,14 @@ export class SessionManager {
         this.assertCurrent(generation);
         return result;
       } catch (retryError) {
-        if (statusOf(retryError) === 403 && typeof retryError === 'object' && retryError !== null && 'code' in retryError && retryError.code === 'PASSWORD_REAUTH_REQUIRED' && this.requestPasswordVerification && path !== '/auth/verify-password') { await this.requestPasswordVerification(); this.assertCurrent(generation); const result = await this.api<T>(path, { ...options, accessToken: this.accessToken! }); this.assertCurrent(generation); return result; }
+        const verify = this.reauthentication(retryError, path);
+        if (verify) {
+          await verify();
+          this.assertCurrent(generation);
+          const result = await this.api<T>(path, { ...options, accessToken: this.accessToken! });
+          this.assertCurrent(generation);
+          return result;
+        }
         if (statusOf(retryError) === 401 && generation === this.generation) await this.logout();
         throw retryError;
       }

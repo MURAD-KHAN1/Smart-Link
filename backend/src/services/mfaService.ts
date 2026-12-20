@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import mongoose from 'mongoose';
 import { generateSecret, generateURI, verify } from 'otplib';
 import { env } from '../config/env.js';
+import type { AuthIdentity } from '../middleware/auth.js';
 import { ApiError } from '../middleware/error.js';
 import { User, type UserDocument } from '../models/User.js';
 import { Organization } from '../models/Organization.js';
@@ -28,28 +29,31 @@ function decryptMfaSecret(value: string) {
   return Buffer.concat([decipher.update(Buffer.from(encrypted, 'base64url')), decipher.final()]).toString('utf8');
 }
 
-export async function createLoginChallenge(user: UserDocument) {
+export async function createLoginChallenge(user: UserDocument, stepUpSessionId?: string) {
   await enforceAccountLimit(`mfa:create:${user._id}`, 10, env.MFA_CHALLENGE_TTL_SECONDS * 1000);
   const challengeToken = crypto.randomBytes(48).toString('base64url');
   const enrollmentRequired = !user.mfaEnabled;
+  if (stepUpSessionId && enrollmentRequired) throw new ApiError(403, 'An enrolled authenticator is required');
   const expiresAt = new Date(Date.now() + env.MFA_CHALLENGE_TTL_SECONDS * 1000);
   await MfaChallenge.create({
-    userId: user._id, organizationId: user.organizationId, authVersion: user.authVersion,
+    userId: user._id, organizationId: user.organizationId, authVersion: user.authVersion, stepUpSessionId,
     tokenHash: hashOpaqueToken(challengeToken), enrollmentRequired, expiresAt,
     pendingSecretEncrypted: enrollmentRequired ? encryptMfaSecret(generateSecret()) : undefined,
   });
   await audit('mfa.challenge_created', String(user.organizationId), String(user._id), String(user._id));
-  return { mfaRequired: true as const, challengeToken, enrollmentRequired, expiresAt: expiresAt.toISOString() };
+  return { mfaRequired: true as const, challengeToken, ...(stepUpSessionId ? { stepUp: true as const } : {}), enrollmentRequired, expiresAt: expiresAt.toISOString() };
 }
-async function getChallenge(challengeToken: string, attempt: boolean) {
+async function getChallenge(challengeToken: string, attempt: boolean, stepUp?: AuthIdentity) {
   const tokenHash = hashOpaqueToken(challengeToken);
   await enforceAccountLimit(`mfa:challenge:${tokenHash}`, 10, env.MFA_CHALLENGE_TTL_SECONDS * 1000);
-  const filter = { tokenHash, consumedAt: null, expiresAt: { $gt: new Date() }, attempts: { $lt: MAX_CHALLENGE_ATTEMPTS } };
+  const filter = { tokenHash,
+    ...(stepUp ? { stepUpSessionId: stepUp.sid, userId: stepUp.sub, organizationId: stepUp.organizationId, authVersion: stepUp.authVersion } : { stepUpSessionId: { $exists: false } }),
+    consumedAt: null, expiresAt: { $gt: new Date() }, attempts: { $lt: MAX_CHALLENGE_ATTEMPTS } };
   const query = attempt
     ? MfaChallenge.findOneAndUpdate(filter, { $inc: { attempts: 1 } }, { returnDocument: 'after' })
     : MfaChallenge.findOne(filter);
   const challenge = await query.select('+pendingSecretEncrypted');
-  if (!challenge) throw new ApiError(401, 'MFA challenge is invalid or expired');
+  if (!challenge) throw new ApiError(stepUp ? 422 : 401, 'MFA challenge is invalid or expired');
   await enforceAccountLimit(`mfa:user:${challenge.userId}`, 10, 15 * 60 * 1000);
   const user = await User.findOne({
     _id: challenge.userId, organizationId: challenge.organizationId,
@@ -72,17 +76,18 @@ export async function enrollMfa(challengeToken: string) {
   };
 }
 
-export async function verifyMfa(challengeToken: string, code: string) {
-  const { challenge, user } = await getChallenge(challengeToken, true);
+export async function verifyMfa(challengeToken: string, code: string, stepUp?: AuthIdentity) {
+  const { challenge, user } = await getChallenge(challengeToken, true, stepUp);
+  const invalid = () => new ApiError(stepUp ? 422 : 401, 'MFA verification failed. Use a fresh code or request another challenge.');
   const encryptedSecret = challenge.enrollmentRequired ? challenge.pendingSecretEncrypted : user.mfaSecretEncrypted;
   if (!encryptedSecret) throw new ApiError(401, 'MFA verification failed');
   const verified = await verify({
     secret: decryptMfaSecret(encryptedSecret), token: code,
-    epochTolerance: 30, afterTimeStep: challenge.enrollmentRequired ? undefined : user.mfaLastUsedStep,
+    epochTolerance: 30, afterTimeStep: !challenge.enrollmentRequired && user.mfaLastUsedStep >= 0 ? user.mfaLastUsedStep : undefined,
   });
   if (!verified.valid || !('timeStep' in verified) || typeof verified.timeStep !== 'number') {
     await audit('mfa.verification_failed', String(user.organizationId), String(user._id), String(user._id));
-    throw new ApiError(401, 'MFA verification failed');
+    throw invalid();
   }
   const step = verified.timeStep;
   const recoveryCodes = challenge.enrollmentRequired
@@ -109,7 +114,17 @@ export async function verifyMfa(challengeToken: string, code: string) {
           { _id: user._id, organizationId: user.organizationId, authVersion: user.authVersion, status: 'ACTIVE', mfaEnabled: true, mfaLastUsedStep: { $lt: step } },
           { $set: { mfaLastUsedStep: step } }, { returnDocument: 'after', session },
         );
-      if (!updated) throw new ApiError(401, 'MFA verification failed');
+      if (!updated) throw invalid();
+      if (stepUp) {
+        const verifiedAt = new Date();
+        const live = await Session.updateOne({ _id: stepUp.sid, userId: user._id, organizationId: user.organizationId,
+          authVersion: user.authVersion, revokedAt: null, expiresAt: { $gt: verifiedAt },
+          ...(env.NODE_ENV === 'production' ? { mfaVerified: true } : {}) },
+          { $set: { mfaVerified: true, mfaVerifiedAt: verifiedAt } }, { session });
+        if (!live.matchedCount) throw new ApiError(401, 'Authentication required');
+        await audit('mfa.reverified', user.organizationId, user._id, stepUp.sid, session);
+        return;
+      }
       authVersion = updated.authVersion;
       if (challenge.enrollmentRequired) {
         await Session.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: new Date() } }, { session });
@@ -119,6 +134,7 @@ export async function verifyMfa(challengeToken: string, code: string) {
   } finally {
     await session.endSession();
   }
+  if (stepUp) return;
   const response = await buildSessionResponse(user._id, user.organizationId, true, authVersion);
   return recoveryCodes ? { ...response, recoveryCodes } : response;
 }

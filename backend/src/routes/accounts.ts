@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { requestOwnerOtp, verifyOwnerOtp } from '../services/ownerRecovery.js';
 import mongoose from 'mongoose';
 import sharp from 'sharp';
+import { env } from '../config/env.js';
 import { Session } from '../models/Session.js';
 import { PasswordReset } from '../models/PasswordReset.js';
 import { hashPassword } from '../services/authService.js';
@@ -14,7 +15,7 @@ import { User } from '../models/User.js';
 import { normalizePakistanPhone } from '../services/phone.js';
 import { Invitation } from '../models/Invitation.js';
 import {
-  activateInvitation, emailSchema, issueInvitation, opaqueTokenSchema,
+  activateInvitation, emailSchema, issueInvitation, issuePhoneRecovery, opaqueTokenSchema,
   requestPasswordReset, resetPassword, revokeInvitation, slugSchema, registerCustomer, updateCustomer, confirmCustomerEmail, sendCustomerInvitation,
 } from '../services/accountService.js';
 import { createLoginChallenge, enrollMfa, recoverMfa, verifyMfa } from '../services/mfaService.js';
@@ -115,7 +116,7 @@ accountsRouter.post('/customers/:id/history', requireAuth, requireRole('OWNER'),
   const id = customerIdSchema.parse(req.params.id);
   const { cursor } = z.object({ cursor: customerIdSchema.optional() }).strict().parse(req.body ?? {});
   if (!await User.exists({ _id: id, organizationId: req.auth!.organizationId, role: 'CUSTOMER' })) throw new ApiError(404, 'Customer not found');
-  const rows = await AuditLog.find({ organizationId: req.auth!.organizationId, targetId: id, event: { $in: ['customer.archived', 'customer.restored', 'customer.blocked', 'customer.unblocked', 'invitation.sent', 'invitation.resent', 'invitation.delivery_failed', 'customer.activated', 'customer.updated', 'customer.password_reset', 'customer.password_changed', 'customer.photo_updated', 'customer.photo_removed', 'customer.created', 'customer.password_account_created'] }, ...(cursor ? { _id: { $lt: cursor } } : {}) }).sort({ _id: -1 }).limit(21).lean();
+  const rows = await AuditLog.find({ organizationId: req.auth!.organizationId, targetId: id, event: { $in: ['customer.archived', 'customer.restored', 'customer.blocked', 'customer.unblocked', 'invitation.sent', 'invitation.resent', 'invitation.delivery_failed', 'customer.activated', 'customer.updated', 'customer.password_reset', 'customer.phone_recovery_identity_confirmed', 'invitation.phone_identity_confirmed', 'customer.password_changed', 'customer.photo_updated', 'customer.photo_removed', 'customer.created', 'customer.password_account_created'] }, ...(cursor ? { _id: { $lt: cursor } } : {}) }).sort({ _id: -1 }).limit(21).lean();
   const page = rows.slice(0, 20);
   res.json({ events: page.map((row) => ({ id: String(row._id), action: row.event, organizationId: String(row.organizationId), customerId: row.targetId, actorId: String(row.actorId), actorName: row.actorName, previousStatus: row.previousStatus, newStatus: row.newStatus, reason: row.reason, timestamp: row.createdAt, correlationId: row.correlationId })), nextCursor: rows.length > 20 ? String(page[page.length - 1]._id) : null });
 });
@@ -129,9 +130,18 @@ accountsRouter.get('/customers/:id/profile', requireAuth, requireRole('OWNER'), 
   const id = customerIdSchema.parse(req.params.id);
   const c = await User.findOne({ _id: id, organizationId: req.auth!.organizationId, role: 'CUSTOMER' }).select('+profileImage').lean();
   if (!c) throw new ApiError(404, 'Customer not found');
-  res.json({ id: String(c._id), name: c.name, status: c.status, phone: c.phone ?? '', email: c.email ?? null, city: c.city ?? '', installationDate: c.installationDate ?? null, notes: c.notes ?? '', createdAt: c.createdAt, updatedAt: c.updatedAt, createdByName: c.createdByName ?? null, hasPhoto: !!c.profileImage, photo: c.profileImage?.toString('base64') ?? null });
+  res.json({ id: String(c._id), name: c.name, status: c.status, phone: c.phone ?? '', email: c.email ?? null, city: c.city ?? '', installationDate: c.installationDate ?? null, notes: c.notes ?? '', createdAt: c.createdAt, updatedAt: c.updatedAt, createdByName: c.createdByName ?? null, assistedAccess: env.NODE_ENV === 'production' && !c.email && !!c.phone, hasPhoto: !!c.profileImage, photo: c.profileImage?.toString('base64') ?? null });
 });
+accountsRouter.post('/customers/:id/phone-recovery', requireAuth, requireRole('OWNER'), requireFreshMfa, async (req, res) => {
+  noQuery(req);
+  if (env.NODE_ENV !== 'production') throw new ApiError(404, 'Not found');
+  const id = customerIdSchema.parse(req.params.id);
+  z.object({ identityConfirmed: z.literal(true) }).strict().parse(req.body);
+  res.json(await issuePhoneRecovery(req.auth!.organizationId, req.auth!.sub, id));
+});
+
 accountsRouter.post('/customers/:id/reset-password', requireAuth, requireRole('OWNER'), requireFreshMfa, async (req, res) => {
+  if (env.NODE_ENV === 'production') throw new ApiError(404, 'Not found');
   const id = customerIdSchema.parse(req.params.id); const { password, identityConfirmed } = z.object({ password: z.string().min(8).max(128), identityConfirmed: z.literal(true) }).strict().parse(req.body);
   await enforceAccountLimit('owner-customer-reset:' + req.auth!.organizationId + ':' + id, 5, 15 * 60000);
   const hash = await hashPassword(password); const session = await mongoose.startSession();
@@ -166,8 +176,8 @@ accountsRouter.delete('/customers/:id/photo', requireAuth, requireRole('OWNER'),
 accountsRouter.post('/customers/:id/invitation', requireAuth, requireRole('OWNER'), requireFreshMfa, async (req, res) => {
   noQuery(req);
   const id = customerIdSchema.parse(req.params.id);
-  z.object({}).strict().parse(req.body ?? {});
-  res.json(await sendCustomerInvitation(req.auth!.organizationId, req.auth!.sub, id));
+  const { identityConfirmed } = z.object({ identityConfirmed: z.literal(true).optional() }).strict().parse(req.body ?? {});
+  res.json(await sendCustomerInvitation(req.auth!.organizationId, req.auth!.sub, id, identityConfirmed));
 });
 accountsRouter.post('/customers/:id/block', requireAuth, requireRole('OWNER'), requireFreshMfa, async (req, res) => {
   noQuery(req); const id = customerIdSchema.parse(req.params.id); const { reason } = reasonSchema.parse(req.body);
@@ -187,6 +197,7 @@ accountsRouter.post('/customers/:id/restore', requireAuth, requireRole('OWNER'),
 });
 accountsRouter.post('/customers/generate-password', requireAuth, requireRole('OWNER'), requireFreshMfa, async (req, res) => {
   noQuery(req); z.object({}).strict().parse(req.body ?? {});
+  if (env.NODE_ENV === 'production') throw new ApiError(404, 'Not found');
   res.json({ password: crypto.randomBytes(18).toString('base64url') });
 });
 accountsRouter.post('/customers', requireAuth, requireRole('OWNER'), requireFreshMfa, async (req, res) => {
@@ -207,6 +218,7 @@ accountsRouter.post('/customers/:id/update', requireAuth, requireRole('OWNER'), 
 accountsRouter.post('/verify-email', async (req, res) => {
   noQuery(req);
   const { token } = z.object({ token: opaqueTokenSchema }).strict().parse(req.body);
+  await enforceAccountLimit('email-verification-ip:' + req.ip, 20);
   res.json(await confirmCustomerEmail(token));
 });
 accountsRouter.post('/invitations', requireAuth, requireRole('OWNER'), requireFreshMfa, async (req, res) => {
@@ -243,10 +255,19 @@ accountsRouter.post('/mfa/challenge', requireAuth, requireRole('OWNER'), async (
   noQuery(req);
   z.object({}).strict().parse(req.body ?? {});
   const user = await User.findOne({
-    _id: req.auth!.sub, organizationId: req.auth!.organizationId, role: 'OWNER', status: 'ACTIVE',
+    _id: req.auth!.sub, organizationId: req.auth!.organizationId, role: 'OWNER', status: 'ACTIVE', authVersion: req.auth!.authVersion,
   });
   if (!user) throw new ApiError(401, 'Authentication required');
-  res.json({ ...await createLoginChallenge(user), stepUp: true });
+  if (env.NODE_ENV !== 'production' && !user.mfaEnabled) {
+    return res.json({ ...await createLoginChallenge(user), stepUp: true });
+  }
+  return res.json(await createLoginChallenge(user, req.auth!.sid));
+});
+accountsRouter.post('/mfa/step-up/verify', requireAuth, requireRole('OWNER'), async (req, res) => {
+  noQuery(req);
+  const { challengeToken, code } = challengeSchema.extend({ code: z.string().regex(/^[0-9]{6}$/) }).strict().parse(req.body);
+  await verifyMfa(challengeToken, code, req.auth!);
+  res.status(204).end();
 });
 accountsRouter.post('/mfa/enroll', async (req, res) => {
   noQuery(req);

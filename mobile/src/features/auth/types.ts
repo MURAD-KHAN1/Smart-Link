@@ -6,6 +6,7 @@ export interface User {
   email: string | null;
   role: Role;
   organizationId: string;
+  verifiedAccountDelivery?: boolean;
   organization: { id: string; name: string; slug: string };
 }
 export interface SessionBundle {

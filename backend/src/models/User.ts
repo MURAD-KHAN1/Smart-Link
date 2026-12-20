@@ -3,6 +3,7 @@ import { Schema, model, models, type HydratedDocument, type Model, type Types } 
 export interface UserRecord {
   organizationId: Types.ObjectId;
   email?: string;
+  emailVerifiedAt?: Date;
   passwordHash: string;
   name: string;
   phone?: string;
@@ -20,6 +21,7 @@ export interface UserRecord {
   profileImage?: Buffer;
   pendingEmail?: string;
   pendingEmailTokenHash?: string;
+  pendingEmailProduction?: boolean;
   pendingEmailExpiresAt?: Date;
   pendingEmailRequestedBy?: Types.ObjectId;
   role: 'OWNER' | 'CUSTOMER';
@@ -46,6 +48,7 @@ const userSchema = new Schema<UserRecord>({
   notificationPreferences: { billing: { type: Boolean, default: true } },
   organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
   email: { type: String, required: function(this: UserRecord) { return this.role === 'OWNER'; }, lowercase: true, trim: true, maxlength: 254 },
+  emailVerifiedAt: { type: Date, select: false },
   passwordHash: { type: String, required: true, select: false },
   name: { type: String, required: true, trim: true, maxlength: 120 },
   phone: { type: String, trim: true, maxlength: 20 },
@@ -63,6 +66,7 @@ const userSchema = new Schema<UserRecord>({
   createdBy: { type: Schema.Types.ObjectId, ref: 'User' },
   profileImage: { type: Buffer, select: false },
   pendingEmail: { type: String, select: false },
+  pendingEmailProduction: { type: Boolean, select: false },
   pendingEmailTokenHash: { type: String, select: false },
   pendingEmailExpiresAt: { type: Date, select: false },
   pendingEmailRequestedBy: { type: Schema.Types.ObjectId, ref: 'User', select: false },
@@ -83,6 +87,7 @@ const userSchema = new Schema<UserRecord>({
   mfaRecoveryCodeHashes: { type: [String], default: [], select: false },
 }, { timestamps: true });
 
+userSchema.index({ pendingEmailTokenHash: 1 }, { unique: true, partialFilterExpression: { pendingEmailTokenHash: { $type: 'string' } } });
 userSchema.index({ organizationId: 1, email: 1 }, { unique: true, partialFilterExpression: { email: { $type: 'string' } }, name: 'organization_email_present_unique' });
 userSchema.index({ organizationId: 1, phoneKey: 1 }, { unique: true, partialFilterExpression: { phoneKey: { $type: 'string' } }, name: 'organization_phone_unique' });
 export type UserDocument = HydratedDocument<UserRecord>;

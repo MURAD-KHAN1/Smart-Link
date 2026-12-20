@@ -95,8 +95,8 @@ export function requireFreshMfa(req: Request, res: Response, next: NextFunction)
   }
   const verifiedAt = req.auth?.mfaVerifiedAt?.getTime();
   const oldestAccepted = Date.now() - env.MFA_CHALLENGE_TTL_SECONDS * 1000;
-  if (!req.auth?.mfaVerified || !verifiedAt || verifiedAt < oldestAccepted) {
-    return res.status(403).json({ error: 'Fresh MFA verification required' });
+  if (!req.auth?.mfaVerified || !verifiedAt || verifiedAt > Date.now() || verifiedAt < oldestAccepted) {
+    return res.status(403).json({ error: 'Fresh MFA verification required', code: 'MFA_REAUTH_REQUIRED' });
   }
   return next();
 }

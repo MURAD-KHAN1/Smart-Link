@@ -39,6 +39,7 @@ export function serializeUser(user: SafeUserSource, organization: SafeOrganizati
   return {
     id: String(user._id), name: user.name, email: user.email ?? null, role: user.role,
     organizationId: String(user.organizationId),
+    ...(env.NODE_ENV === 'production' ? { verifiedAccountDelivery: true } : {}),
     organization: { id: String(organization._id), name: organization.name, slug: organization.slug },
   };
 }

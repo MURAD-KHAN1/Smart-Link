@@ -32,29 +32,67 @@ const Context = createContext<{
 export function AuthProvider({ children }: { children: ReactNode }) {
   const theme = useTheme();
   const pending = useRef<{ promise: Promise<void>; resolve: () => void; reject: (error: Error) => void } | null>(null);
-  const [showPassword, setShowPassword] = useState(false); const [password, setPassword] = useState(''); const [passwordBusy, setPasswordBusy] = useState(false); const [passwordError, setPasswordError] = useState('');
+  const [verification, setVerification] = useState<'password' | 'mfa' | null>(null);
+  const [password, setPassword] = useState('');
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [passwordError, setPasswordError] = useState('');
   const [challenge, setChallenge] = useState<MfaChallenge | null>(null);
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   useEffect(() => {
-    session.requestPasswordVerification = () => {
+    const open = (method: 'password' | 'mfa') => {
       if (pending.current) return pending.current.promise;
-      let resolve!: () => void; let reject!: (error: Error) => void;
+      let resolve!: () => void;
+      let reject!: (error: Error) => void;
       const promise = new Promise<void>((accept, fail) => { resolve = accept; reject = fail; });
-      pending.current = { promise, resolve, reject }; setPassword(''); setPasswordError(''); setShowPassword(true); return promise;
+      pending.current = { promise, resolve, reject };
+      setPassword(''); setPasswordError(''); setVerification(method);
+      return promise;
     };
-    return () => { session.requestPasswordVerification = null; pending.current?.reject(new Error('Password verification cancelled.')); pending.current = null; };
+    session.requestPasswordVerification = () => open('password');
+    session.requestMfaVerification = () => open('mfa');
+    return () => {
+      session.requestPasswordVerification = null;
+      session.requestMfaVerification = null;
+      pending.current?.reject(new Error('Verification cancelled.'));
+      pending.current = null;
+    };
   }, []);
-  const cancelPassword = () => { if (passwordBusy) return; const waiting = pending.current; pending.current = null; setPassword(''); setShowPassword(false); waiting?.reject(new Error('Password verification cancelled.')); };
-  const verifyPassword = async () => { if (!password || passwordBusy) return; setPasswordBusy(true); setPasswordError(''); try { await session.authenticated('/auth/verify-password', { body: { password } }); const waiting = pending.current; pending.current = null; setPassword(''); setShowPassword(false); waiting?.resolve(); } catch { setPasswordError('Password verification failed. Check your password or try again later.'); } finally { setPasswordBusy(false); } };
+  const cancelPassword = () => {
+    if (passwordBusy) return;
+    const waiting = pending.current;
+    pending.current = null; setPassword(''); setVerification(null);
+    waiting?.reject(new Error('Verification cancelled.'));
+  };
+  const canVerify = verification === 'mfa' ? /^\d{6}$/.test(password) : Boolean(password);
+  const verifyPassword = async () => {
+    const waiting = pending.current;
+    if (!waiting || !canVerify || passwordBusy) return;
+    setPasswordBusy(true); setPasswordError('');
+    try {
+      if (verification === 'mfa') {
+        const { challengeToken } = await session.authenticated<MfaChallenge>('/auth/mfa/challenge', { body: {} });
+        if (pending.current !== waiting) return;
+        await session.authenticated('/auth/mfa/step-up/verify', { body: { challengeToken, code: password } });
+      } else {
+        await session.authenticated('/auth/verify-password', { body: { password } });
+      }
+      if (pending.current !== waiting) return;
+      pending.current = null; setPassword(''); setVerification(null);
+      waiting.resolve();
+    } catch (error) {
+      if (pending.current === waiting) setPasswordError(error instanceof Error ? error.message : 'Verification failed.');
+    } finally { setPasswordBusy(false); }
+  };
   useEffect(() => {
     void session.restore();
     let previousUser: string | undefined;
     const unsubscribe = session.subscribe(() => {
       const state = session.getSnapshot();
       const userKey = state.user ? state.user.organizationId + ':' + state.user.id : undefined;
+      const userChanged = previousUser !== undefined && userKey !== previousUser;
       if (userKey !== previousUser) queryClient.clear();
       previousUser = userKey;
-      if (state.status !== 'authenticated') { setRecoveryCodes([]); if (pending.current) { pending.current.reject(new Error('Session ended.')); pending.current = null; setPassword(''); setShowPassword(false); } }
+      if (state.status !== 'authenticated' || userChanged) { setRecoveryCodes([]); if (pending.current) { pending.current.reject(new Error('Session ended.')); pending.current = null; setPassword(''); setVerification(null); } }
     });
     // Re-check server-side revocation whenever the app returns to the foreground.
     const appState = AppState.addEventListener('change', (state) => {
@@ -65,7 +103,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
     return () => { unsubscribe(); appState.remove(); };
   }, []);
-  return <QueryClientProvider client={queryClient}><Context.Provider value={{ challenge, setChallenge, recoveryCodes, setRecoveryCodes }}>{children}<Modal visible={showPassword} transparent animationType="fade" onRequestClose={cancelPassword}><KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1, justifyContent: 'center', padding: 24, backgroundColor: '#07162BCC' }}><View style={{ padding: 22, borderRadius: 20, backgroundColor: theme.surface, gap: 14 }}><Text accessibilityRole="header" style={{ color: theme.text, fontSize: 20, fontWeight: '800' }}>Confirm your password</Text><Text style={{ color: theme.muted, lineHeight: 20 }}>Verify your identity to complete this sensitive action.</Text><TextInput accessibilityLabel="Owner password" secureTextEntry autoComplete="current-password" value={password} onChangeText={setPassword} editable={!passwordBusy} placeholder="Your password" placeholderTextColor={theme.muted} style={{ color: theme.text, backgroundColor: theme.background, borderColor: theme.border, borderWidth: 1, borderRadius: 12, minHeight: 50, paddingHorizontal: 14 }} />{!!passwordError && <Text accessibilityLiveRegion="polite" style={{ color: theme.error }}>{passwordError}</Text>}<View style={{ flexDirection: 'row', gap: 10 }}><Pressable accessibilityRole="button" disabled={passwordBusy} onPress={cancelPassword} style={{ flex: 1, padding: 14, alignItems: 'center', borderRadius: 12, backgroundColor: theme.inset }}><Text style={{ color: theme.text, fontWeight: '700' }}>Cancel</Text></Pressable><Pressable accessibilityRole="button" disabled={passwordBusy || !password} onPress={() => { void verifyPassword(); }} style={{ flex: 1, padding: 14, alignItems: 'center', borderRadius: 12, backgroundColor: theme.accent, opacity: passwordBusy || !password ? 0.6 : 1 }}>{passwordBusy ? <ActivityIndicator color="#fff" /> : <Text style={{ color: '#fff', fontWeight: '700' }}>Verify</Text>}</Pressable></View></View></KeyboardAvoidingView></Modal></Context.Provider></QueryClientProvider>;
+  return <QueryClientProvider client={queryClient}><Context.Provider value={{ challenge, setChallenge, recoveryCodes, setRecoveryCodes }}>{children}<Modal visible={verification !== null} transparent animationType="fade" onRequestClose={cancelPassword}><KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1, justifyContent: 'center', padding: 24, backgroundColor: '#07162BCC' }}><View style={{ padding: 22, borderRadius: 20, backgroundColor: theme.surface, gap: 14 }}><Text accessibilityRole="header" style={{ color: theme.text, fontSize: 20, fontWeight: '800' }}>{verification === 'mfa' ? 'Confirm with your authenticator' : 'Confirm your password'}</Text><Text style={{ color: theme.muted, lineHeight: 20 }}>Verify your identity to complete this sensitive action.</Text><TextInput accessibilityLabel={verification === 'mfa' ? 'Authenticator code' : 'Owner password'} secureTextEntry={verification !== 'mfa'} autoComplete={verification === 'mfa' ? 'off' : 'current-password'} keyboardType={verification === 'mfa' ? 'number-pad' : 'default'} maxLength={verification === 'mfa' ? 6 : 1024} value={password} onChangeText={setPassword} editable={!passwordBusy} placeholder={verification === 'mfa' ? 'Six-digit code' : 'Your password'} placeholderTextColor={theme.muted} style={{ color: theme.text, backgroundColor: theme.background, borderColor: theme.border, borderWidth: 1, borderRadius: 12, minHeight: 50, paddingHorizontal: 14 }} />{!!passwordError && <Text accessibilityLiveRegion="polite" style={{ color: theme.error }}>{passwordError}</Text>}<View style={{ flexDirection: 'row', gap: 10 }}><Pressable accessibilityRole="button" disabled={passwordBusy} onPress={cancelPassword} style={{ flex: 1, padding: 14, alignItems: 'center', borderRadius: 12, backgroundColor: theme.inset }}><Text style={{ color: theme.text, fontWeight: '700' }}>Cancel</Text></Pressable><Pressable accessibilityRole="button" disabled={passwordBusy || !canVerify} onPress={() => { void verifyPassword(); }} style={{ flex: 1, padding: 14, alignItems: 'center', borderRadius: 12, backgroundColor: theme.accent, opacity: passwordBusy || !canVerify ? 0.6 : 1 }}>{passwordBusy ? <ActivityIndicator color="#fff" /> : <Text style={{ color: '#fff', fontWeight: '700' }}>Verify</Text>}</Pressable></View></View></KeyboardAvoidingView></Modal></Context.Provider></QueryClientProvider>;
 }
 export function useAuth() {
   const context = useContext(Context);

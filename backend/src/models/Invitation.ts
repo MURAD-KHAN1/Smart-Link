@@ -8,9 +8,10 @@ const invitationSchema = new Schema({
   phone: { type: String, trim: true, maxlength: 20 },
   name: { type: String, required: true, trim: true, maxlength: 120 },
   tokenHash: { type: String, required: true, unique: true, select: false },
+  purpose: { type: String, enum: ['email', 'phone', 'owner'] },
   expiresAt: { type: Date, required: true },
   lastIssuedAt: Date,
-  deliveryStatus: { type: String, enum: ['pending', 'private_outbox', 'unavailable', 'unknown'], default: 'unknown' },
+  deliveryStatus: { type: String, enum: ['pending', 'accepted', 'in_person', 'private_outbox', 'unavailable', 'unknown'], default: 'unknown' },
   consumedAt: { type: Date, default: null },
   revokedAt: { type: Date, default: null },
 }, { timestamps: true });

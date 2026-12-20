@@ -19,6 +19,7 @@ import { audit } from './security.js';
 import { enforceAccountLimit } from './rateLimit.js';
 import { normalizePakistanPhone } from './phone.js';
 import { Notification } from '../models/Finance.js';
+import { enqueueAccountEmail, enqueueRecoveryRequest } from './accountDelivery.js';
 import { OwnerOtp } from '../models/OwnerOtp.js';
 import { createInitialSubscription, type InitialSubscription } from './subscriptionService.js';
 
@@ -33,6 +34,7 @@ export const ownerProvisionSchema = z.object({
   name: z.string().trim().min(2).max(120),
   password: passwordSchema,
 }).strict();
+const productionOwnerSchema = ownerProvisionSchema.omit({ password: true });
 
 export function hashOpaqueToken(token: string) {
   return crypto.createHash('sha256').update(token).digest('hex');
@@ -87,17 +89,29 @@ export async function deliverDevelopmentLink(kind: 'invitation' | 'password-rese
   await restrictPermissions(filename, false);
 }
 
+// Called only by the technical operator's provisioning command.
 export async function provisionOwner(input: unknown) {
-  if (env.NODE_ENV !== 'development' && env.NODE_ENV !== 'test') throw new ApiError(403, 'Owner provisioning is development-only');
-  const data = ownerProvisionSchema.parse(input);
-  const passwordHash = await hashPassword(data.password);
+  const production = env.NODE_ENV === 'production';
+  if (production && env.DELIVERY_MODE !== 'resend') throw new ApiError(503, 'Owner provisioning requires verified delivery');
+  const data = production ? productionOwnerSchema.parse(input) : ownerProvisionSchema.parse(input);
+  const token = createOpaqueToken();
+  const passwordHash = await hashPassword(production ? createOpaqueToken() : ownerProvisionSchema.parse(input).password);
   try {
     return await transaction(async (session) => {
       const [organization] = await Organization.create([{ name: data.organizationName, slug: data.organizationSlug, status: 'ACTIVE' }], { session });
       const [owner] = await User.create([{
         organizationId: organization._id, email: data.email, name: data.name,
-        passwordHash, role: 'OWNER', status: 'ACTIVE', authVersion: 0,
+        passwordHash, role: 'OWNER', status: production ? 'INVITED' : 'ACTIVE', authVersion: 0,
       }], { session });
+      if (production) {
+        const tokenHash = hashOpaqueToken(token);
+        const expiresAt = new Date(Date.now() + Math.min(env.INVITATION_TTL_HOURS, 24) * 3600000);
+        const [invitation] = await Invitation.create([{ organizationId: organization._id, customerId: owner._id,
+          invitedBy: owner._id, email: owner.email, name: owner.name, purpose: 'owner', tokenHash, expiresAt,
+          lastIssuedAt: new Date(), deliveryStatus: 'pending' }], { session });
+        await enqueueAccountEmail('owner-activation', String(organization._id), String(invitation._id), data.email,
+          token, tokenHash, expiresAt, session);
+      }
       await audit('owner.provisioned', String(organization._id), String(owner._id), String(owner._id), session);
       return { organizationId: String(organization._id), organizationSlug: organization.slug, userId: String(owner._id) };
     });
@@ -107,8 +121,34 @@ export async function provisionOwner(input: unknown) {
   }
 }
 
-export async function issueInvitation(organizationId: string, actorId: string, input: { email: string; name: string }) {
+export async function reissueOwnerActivation(input: unknown) {
+  if (env.NODE_ENV !== 'production' || env.DELIVERY_MODE !== 'resend') throw new ApiError(403, 'Production owner activation is required');
+  const { organizationSlug, email } = productionOwnerSchema.pick({ organizationSlug: true, email: true }).parse(input);
+  await enforceAccountLimit(`owner-activation:${organizationSlug}:${email}`, 3, 3600000);
   const token = createOpaqueToken();
+  const tokenHash = hashOpaqueToken(token);
+  const expiresAt = new Date(Date.now() + Math.min(env.INVITATION_TTL_HOURS, 24) * 3600000);
+  await transaction(async session => {
+    const organization = await Organization.findOne({ slug: organizationSlug, status: 'ACTIVE' }).session(session);
+    const owner = organization && await User.findOneAndUpdate({ organizationId: organization._id, email, role: 'OWNER', status: 'INVITED' },
+      { $inc: { invitationRevision: 1 } }, { session, returnDocument: 'after' });
+    if (!owner) throw new ApiError(404, 'Pending owner not found');
+    const invitation = await Invitation.findOneAndUpdate({
+      organizationId: owner.organizationId, email,
+    }, {
+      $set: { customerId: owner._id, invitedBy: owner._id, name: owner.name, purpose: 'owner', tokenHash, expiresAt,
+        lastIssuedAt: new Date(), deliveryStatus: 'pending', consumedAt: null, revokedAt: null },
+    }, { upsert: true, returnDocument: 'after', runValidators: true, session });
+    await enqueueAccountEmail('owner-activation', String(owner.organizationId), String(invitation._id), email, token, tokenHash, expiresAt, session);
+    await audit('owner.activation_reissued', owner.organizationId, owner._id, owner._id, session);
+  });
+}
+
+export async function issueInvitation(organizationId: string, actorId: string, input: { email: string; name: string }) {
+  await enforceAccountLimit(`invitation-owner:${organizationId}:${actorId}`, 30, 3600000);
+  await enforceAccountLimit(`invitation-address:${organizationId}:${input.email}`, 5, 3600000);
+  const token = createOpaqueToken();
+  const tokenHash = hashOpaqueToken(token);
   const expiresAt = new Date(Date.now() + env.INVITATION_TTL_HOURS * 60 * 60 * 1000);
   let result;
   try {
@@ -119,9 +159,10 @@ export async function issueInvitation(organizationId: string, actorId: string, i
       if (await User.exists({ organizationId, email: input.email }).session(session)) throw new ApiError(409, 'Account already exists');
       const invitation = await Invitation.findOneAndUpdate(
         { organizationId, email: input.email },
-        { $set: { name: input.name, invitedBy: actorId, tokenHash: hashOpaqueToken(token), expiresAt, consumedAt: null, revokedAt: null } },
+        { $set: { name: input.name, invitedBy: actorId, tokenHash, expiresAt, purpose: 'email', lastIssuedAt: new Date(), deliveryStatus: 'pending', consumedAt: null, revokedAt: null } },
         { upsert: true, returnDocument: 'after', runValidators: true, session },
       );
+      if (env.DELIVERY_MODE === 'resend') await enqueueAccountEmail('invitation', organizationId, String(invitation._id), input.email, token, tokenHash, expiresAt, session);
       await audit('invitation.issued', organizationId, actorId, String(invitation._id), session);
       return { id: String(invitation._id), email: invitation.email, name: invitation.name, expiresAt };
     });
@@ -129,8 +170,10 @@ export async function issueInvitation(organizationId: string, actorId: string, i
     if (duplicateKey(error)) throw new ApiError(409, 'Invitation could not be issued');
     throw error;
   }
+  if (env.DELIVERY_MODE === 'resend') return { ...result, delivery: 'pending' };
   try {
     await deliverDevelopmentLink('invitation', input.email, organizationId, token);
+    await Invitation.updateOne({ _id: result.id, organizationId, tokenHash }, { $set: { deliveryStatus: 'private_outbox' } });
   } catch (error) {
     await Invitation.updateOne({ _id: result.id, tokenHash: hashOpaqueToken(token) }, { $set: { revokedAt: new Date() } });
     await audit('invitation.delivery_failed', organizationId, actorId, result.id);
@@ -151,6 +194,8 @@ export async function registerCustomer(organizationId: string, actorId: string, 
   const tokenHash = hashOpaqueToken(token);
   const expiresAt = new Date(Date.now() + env.INVITATION_TTL_HOURS * 60 * 60 * 1000);
   const { initialPassword, initialSubscription, ...details } = input;
+  if (initialPassword && env.NODE_ENV === 'production') throw new ApiError(400, 'The customer must choose a password during activation');
+  await enforceAccountLimit(`customer-create:${organizationId}:${actorId}`, 30, 3600000);
   // Invitation accounts get an unusable random password until activation.
   const passwordHash = await hashPassword(initialPassword ?? createOpaqueToken());
   let result;
@@ -175,10 +220,11 @@ export async function registerCustomer(organizationId: string, actorId: string, 
       if (!input.email) { await audit('customer.created', organizationId, actorId, customerId, session); return { ...saved, invitationId: undefined }; }
       const invitation = await Invitation.findOneAndUpdate(
         { organizationId, email: input.email },
-        { $set: { customerId: customer._id, name: input.name, invitedBy: actorId, tokenHash, expiresAt, lastIssuedAt: new Date(), deliveryStatus: 'pending', consumedAt: null, revokedAt: null } },
+        { $set: { customerId: customer._id, name: input.name, invitedBy: actorId, purpose: 'email', tokenHash, expiresAt, lastIssuedAt: new Date(), deliveryStatus: 'pending', consumedAt: null, revokedAt: null } },
         { upsert: true, returnDocument: 'after', runValidators: true, session },
       );
       await audit('invitation.issued', organizationId, actorId, String(invitation._id), session);
+      if (env.DELIVERY_MODE === 'resend') await enqueueAccountEmail('invitation', organizationId, String(invitation._id), input.email, token, tokenHash, expiresAt, session);
       await AuditLog.create([{ event: 'invitation.sent', organizationId, actorId, actorName: owner.name, targetId: String(customer._id), correlationId: crypto.randomUUID() }], { session });
       return { ...saved, invitationId: String(invitation._id) };
     });
@@ -190,6 +236,7 @@ export async function registerCustomer(organizationId: string, actorId: string, 
   const saved = { customerId: result.customerId, subscription: result.subscription };
   if (initialPassword) return { ...saved, status: 'ACTIVE', delivery: 'not_applicable' };
   if (!input.email || !result.invitationId) return { ...saved, status: 'INVITED', delivery: 'not_applicable' };
+  if (env.DELIVERY_MODE === 'resend') return { ...saved, status: 'INVITED', delivery: 'pending' };
   try {
     await deliverDevelopmentLink('invitation', input.email, organizationId, token);
     await Invitation.updateOne({ _id: result.invitationId, tokenHash }, { $set: { deliveryStatus: 'private_outbox' } });
@@ -202,7 +249,8 @@ export async function registerCustomer(organizationId: string, actorId: string, 
 }
 
 /** Replace the current invitation without creating another customer account. */
-export async function sendCustomerInvitation(organizationId: string, actorId: string, customerId: string) {
+export async function sendCustomerInvitation(organizationId: string, actorId: string, customerId: string, identityConfirmed = false) {
+  await enforceAccountLimit(`invitation-owner:${organizationId}:${actorId}`, 30, 3600000);
   await enforceAccountLimit(`customer-invitation:${organizationId}:${customerId}`, 5, 60 * 60 * 1000);
   const token = createOpaqueToken();
   const tokenHash = hashOpaqueToken(token);
@@ -215,6 +263,8 @@ export async function sendCustomerInvitation(organizationId: string, actorId: st
       if (!customer) throw new ApiError(404, 'Customer not found');
       if (customer.status !== 'INVITED') throw new ApiError(409, 'Only invited customers can receive invitations');
       if (!customer.email && !customer.phone) throw new ApiError(409, 'Customer contact is unavailable');
+      const inPerson = env.NODE_ENV === 'production' && !customer.email;
+      if (inPerson && !identityConfirmed) throw new ApiError(400, 'Verify the customer identity in person first');
       const current = await Invitation.findOne({ organizationId, $or: [{ customerId: customer._id }, ...(customer.email ? [{ email: customer.email }] : [])] }).session(session);
       if (current?.customerId && String(current.customerId) !== customerId) throw new ApiError(409, 'Invitation belongs to another customer');
       const now = new Date();
@@ -222,15 +272,19 @@ export async function sendCustomerInvitation(organizationId: string, actorId: st
       // A customer write serializes this transaction with activation, archive and block.
       const changed = await User.updateOne({ _id: customerId, organizationId, status: 'INVITED' }, { $inc: { invitationRevision: 1 } }, { session });
       if (changed.modifiedCount !== 1) throw new ApiError(409, 'Customer status changed');
-      const expiresAt = new Date(now.getTime() + env.INVITATION_TTL_HOURS * 3600000);
-      const invitation = await Invitation.findOneAndUpdate(current ? { _id: current._id, organizationId } : { organizationId, customerId }, { $set: { customerId, name: customer.name, invitedBy: actorId, tokenHash, expiresAt, lastIssuedAt: now, deliveryStatus: 'pending', consumedAt: null, revokedAt: null, ...(customer.email ? { email: customer.email } : { phone: customer.phone }) }, $unset: customer.email ? { phone: 1 } : { email: 1 } }, { upsert: true, returnDocument: 'after', runValidators: true, session });
+      const expiresAt = new Date(now.getTime() + (inPerson ? 15 * 60000 : env.INVITATION_TTL_HOURS * 3600000));
+      const invitation = await Invitation.findOneAndUpdate(current ? { _id: current._id, organizationId } : { organizationId, customerId }, { $set: { customerId, name: customer.name, invitedBy: actorId, purpose: customer.email ? 'email' : 'phone', tokenHash, expiresAt, lastIssuedAt: now, deliveryStatus: inPerson ? 'in_person' : 'pending', consumedAt: null, revokedAt: null, ...(customer.email ? { email: customer.email } : { phone: customer.phone }) }, $unset: customer.email ? { phone: 1 } : { email: 1 } }, { upsert: true, returnDocument: 'after', runValidators: true, session });
       await AuditLog.create([{ event: current ? 'invitation.resent' : 'invitation.sent', organizationId, actorId, actorName: actor.name, targetId: customerId, correlationId: crypto.randomUUID() }], { session });
-      return { id: String(invitation._id), email: customer.email, phone: customer.email ? undefined : customer.phone, actorName: actor.name };
+      if (inPerson) await audit('invitation.phone_identity_confirmed', organizationId, actorId, customerId, session);
+      if (env.DELIVERY_MODE === 'resend' && customer.email) await enqueueAccountEmail('invitation', organizationId, String(invitation._id), customer.email, token, tokenHash, expiresAt, session);
+      return { id: String(invitation._id), email: customer.email, phone: customer.email ? undefined : customer.phone, actorName: actor.name, inPerson, expiresAt };
     });
   } catch (error) {
     if (duplicateKey(error)) throw new ApiError(409, 'Invitation changed. Refresh and retry.');
     throw error;
   }
+  if (result.inPerson) return { delivery: 'in_person', token, expiresAt: result.expiresAt };
+  if (env.DELIVERY_MODE === 'resend') return { delivery: 'pending' };
   try {
     await deliverDevelopmentLink('invitation', result.email, organizationId, token, result.phone);
     await Invitation.updateOne({ _id: result.id, tokenHash }, { $set: { deliveryStatus: 'private_outbox' } });
@@ -243,34 +297,41 @@ export async function sendCustomerInvitation(organizationId: string, actorId: st
 }
 
 export async function updateCustomer(organizationId: string, actorId: string, customerId: string, input: CustomerInput) {
+  if (env.NODE_ENV === 'production' && input.email) await enforceAccountLimit(`email-verification:${organizationId}:${customerId}`, 5, 3600000);
   const token = createOpaqueToken();
   const tokenHash = hashOpaqueToken(token);
   let result;
   try { result = await transaction(async (session) => {
-    const customer = await User.findOne({ _id: customerId, organizationId, role: 'CUSTOMER', status: { $nin: ['ARCHIVED', 'BLOCKED'] } }).session(session);
+    const customer = await User.findOne({ _id: customerId, organizationId, role: 'CUSTOMER', status: { $nin: ['ARCHIVED', 'BLOCKED'] } }).select('+emailVerifiedAt').session(session);
     if (!customer) throw new ApiError(404, 'Customer not found');
     await ensureUniquePhone(organizationId, input.phone, customerId, session);
     if (customer.email && !input.email) throw new ApiError(400, 'Existing email cannot be removed');
-    const emailChanged = customer.email !== input.email;
+    const emailChanged = customer.email !== input.email || (env.NODE_ENV === 'production' && Boolean(input.email) && !customer.emailVerifiedAt);
+    const expiresAt = new Date(Date.now() + env.INVITATION_TTL_HOURS * 3600000);
     const details = { name: input.name, phone: phoneKey(input.phone), phoneKey: phoneKey(input.phone), ...(input.city === undefined ? {} : { city: input.city }), installationDate: input.installationDate, notes: input.notes };
-    if (emailChanged && await User.exists({ organizationId, email: input.email }).session(session)) throw new ApiError(409, 'Email already in use');
+    if (emailChanged && await User.exists({ organizationId, email: input.email, _id: { $ne: customerId } }).session(session)) throw new ApiError(409, 'Email already in use');
     const update = emailChanged
-      ? { $set: { ...details, pendingEmail: input.email, pendingEmailTokenHash: tokenHash, pendingEmailExpiresAt: new Date(Date.now() + env.INVITATION_TTL_HOURS * 3600000), pendingEmailRequestedBy: actorId } }
-      : { $set: { ...details }, $unset: { pendingEmail: 1, pendingEmailTokenHash: 1, pendingEmailExpiresAt: 1, pendingEmailRequestedBy: 1 } };
+      ? { $set: { ...details, pendingEmail: input.email, pendingEmailProduction: env.NODE_ENV === 'production', pendingEmailTokenHash: tokenHash, pendingEmailExpiresAt: expiresAt, pendingEmailRequestedBy: actorId } }
+      : { $set: { ...details }, $unset: { pendingEmail: 1, pendingEmailProduction: 1, pendingEmailTokenHash: 1, pendingEmailExpiresAt: 1, pendingEmailRequestedBy: 1 } };
     await User.updateOne({ _id: customer._id, organizationId }, update, { session, runValidators: true });
-    if (!customer.email && customer.phone && normalizePakistanPhone(customer.phone) !== phoneKey(input.phone)) {
+    if (customer.phone && customer.phone !== phoneKey(input.phone)) {
+      await PasswordReset.updateMany({ organizationId, userId: customer._id, purpose: 'phone', consumedAt: null }, { $set: { consumedAt: new Date() } }, { session });
       await Invitation.updateMany({ organizationId, customerId: customer._id, consumedAt: null, revokedAt: null }, { $set: { revokedAt: new Date() } }, { session });
+    }
+    if (env.DELIVERY_MODE === 'resend' && emailChanged && input.email) {
+      await enqueueAccountEmail('verify-email', organizationId, customerId, input.email, token, tokenHash, expiresAt, session);
     }
     await audit('customer.updated', organizationId, actorId, customerId, session);
     return { emailChanged };
   }); } catch (error) { if (duplicateKey(error)) throw new ApiError(409, 'Phone or email already in use'); throw error; }
   if (!result) throw new ApiError(500, 'Customer could not be updated');
   if (!result.emailChanged || !input.email) return { emailChange: 'none' };
+  if (env.DELIVERY_MODE === 'resend') return { emailChange: 'pending', delivery: 'pending' };
   try {
     await deliverDevelopmentLink('verify-email', input.email, organizationId, token);
     return { emailChange: 'pending', delivery: 'private_outbox' };
   } catch {
-    await User.updateOne({ _id: customerId, organizationId, pendingEmailTokenHash: tokenHash }, { $unset: { pendingEmail: 1, pendingEmailTokenHash: 1, pendingEmailExpiresAt: 1, pendingEmailRequestedBy: 1 } });
+    await User.updateOne({ _id: customerId, organizationId, pendingEmailTokenHash: tokenHash }, { $unset: { pendingEmail: 1, pendingEmailProduction: 1, pendingEmailTokenHash: 1, pendingEmailExpiresAt: 1, pendingEmailRequestedBy: 1 } });
     await audit('customer.email_delivery_failed', organizationId, actorId, customerId);
     return { emailChange: 'delivery_unavailable' };
   }
@@ -283,18 +344,21 @@ export async function confirmCustomerEmail(token: string) {
   let invite: { email: string; organizationId: string; invitationId: string } | undefined;
   try {
     invite = await transaction(async (session) => {
-      const customer = await User.findOne({ role: 'CUSTOMER', status: { $nin: ['ARCHIVED', 'BLOCKED'] }, pendingEmailTokenHash: tokenHash, pendingEmailExpiresAt: { $gt: new Date() } }).select('+pendingEmail +pendingEmailTokenHash +pendingEmailExpiresAt +pendingEmailRequestedBy').session(session);
+      const customer = await User.findOne({ role: 'CUSTOMER', status: { $in: ['INVITED', 'ACTIVE'] }, pendingEmailTokenHash: tokenHash, pendingEmailExpiresAt: { $gt: new Date() }, ...(env.NODE_ENV === 'production' ? { pendingEmailProduction: true } : {}) }).select('+pendingEmail +pendingEmailTokenHash +pendingEmailExpiresAt +pendingEmailRequestedBy').session(session);
       if (!customer?.pendingEmail || !await Organization.exists({ _id: customer.organizationId, status: 'ACTIVE' }).session(session)) throw new ApiError(400, 'Verification link is invalid or expired');
       if (await User.exists({ organizationId: customer.organizationId, email: customer.pendingEmail, _id: { $ne: customer._id } }).session(session)) throw new ApiError(409, 'Email already in use');
       const email = customer.pendingEmail;
-      const updated = await User.updateOne({ _id: customer._id, pendingEmailTokenHash: tokenHash, pendingEmailExpiresAt: { $gt: new Date() } }, { $set: { email }, $unset: { pendingEmail: 1, pendingEmailTokenHash: 1, pendingEmailExpiresAt: 1, pendingEmailRequestedBy: 1 }, $inc: { authVersion: 1 } }, { session });
+      const updated = await User.updateOne({ _id: customer._id, pendingEmailTokenHash: tokenHash, pendingEmailExpiresAt: { $gt: new Date() } }, { $set: { email, emailVerifiedAt: new Date() }, $unset: { pendingEmail: 1, pendingEmailProduction: 1, pendingEmailTokenHash: 1, pendingEmailExpiresAt: 1, pendingEmailRequestedBy: 1 }, $inc: { authVersion: 1 } }, { session });
       if (updated.modifiedCount !== 1) throw new ApiError(400, 'Verification link is invalid or expired');
       await Session.updateMany({ userId: customer._id, organizationId: customer.organizationId, revokedAt: null }, { $set: { revokedAt: new Date() } }, { session });
       await PasswordReset.updateMany({ userId: customer._id, consumedAt: null }, { $set: { consumedAt: new Date() } }, { session });
       let pendingInvite;
       if (customer.status === 'INVITED') {
         if (!customer.pendingEmailRequestedBy) throw new ApiError(400, 'Verification link is invalid or expired');
-        pendingInvite = await Invitation.findOneAndUpdate({ customerId: customer._id, organizationId: customer.organizationId }, { $set: { email, name: customer.name, invitedBy: customer.pendingEmailRequestedBy, tokenHash: hashOpaqueToken(invitationToken), expiresAt: new Date(Date.now() + env.INVITATION_TTL_HOURS * 3600000), lastIssuedAt: new Date(), deliveryStatus: 'pending', consumedAt: null, revokedAt: null } }, { upsert: true, returnDocument: 'after', session, runValidators: true });
+        const expiresAt = new Date(Date.now() + env.INVITATION_TTL_HOURS * 3600000);
+        const invitationHash = hashOpaqueToken(invitationToken);
+        pendingInvite = await Invitation.findOneAndUpdate({ customerId: customer._id, organizationId: customer.organizationId }, { $set: { email, name: customer.name, invitedBy: customer.pendingEmailRequestedBy, purpose: 'email', tokenHash: invitationHash, expiresAt, lastIssuedAt: new Date(), deliveryStatus: 'pending', consumedAt: null, revokedAt: null }, $unset: { phone: 1 } }, { upsert: true, returnDocument: 'after', session, runValidators: true });
+        if (env.DELIVERY_MODE === 'resend') await enqueueAccountEmail('invitation', String(customer.organizationId), String(pendingInvite._id), email, invitationToken, invitationHash, expiresAt, session);
       }
       await audit('customer.email_verified', String(customer.organizationId), undefined, String(customer._id), session);
       return pendingInvite ? { email, organizationId: String(customer.organizationId), invitationId: String(pendingInvite._id) } : undefined;
@@ -304,6 +368,7 @@ export async function confirmCustomerEmail(token: string) {
     throw error;
   }
   if (invite) {
+    if (env.DELIVERY_MODE === 'resend') return { invitationDelivery: 'pending' };
     try { await deliverDevelopmentLink('invitation', invite.email, invite.organizationId, invitationToken); await Invitation.updateOne({ _id: invite.invitationId, tokenHash: hashOpaqueToken(invitationToken) }, { $set: { deliveryStatus: 'private_outbox' } }); }
     catch { await Invitation.updateOne({ _id: invite.invitationId, tokenHash: hashOpaqueToken(invitationToken) }, { $set: { revokedAt: new Date(), deliveryStatus: 'unavailable' } }); return { invitationDelivery: 'unavailable' }; }
     return { invitationDelivery: 'private_outbox' };
@@ -321,34 +386,42 @@ export async function revokeInvitation(organizationId: string, actorId: string, 
 }
 
 export async function activateInvitation(token: string, password: string) {
+  const tokenHash = hashOpaqueToken(token);
+  await enforceAccountLimit('activate-token:' + tokenHash, 8);
+  const filter = { tokenHash, consumedAt: null, revokedAt: null, expiresAt: { $gt: new Date() },
+    ...(env.NODE_ENV === 'production' ? { purpose: { $in: ['email', 'phone', 'owner'] } } : {}) };
+  const pending = await Invitation.findOne(filter).select('purpose');
+  if (!pending || (pending.purpose === 'owner' && password.length < 12)) throw new ApiError(400, 'Invitation or password is invalid');
   const passwordHash = await hashPassword(password);
   try {
     await transaction(async (session) => {
       const invitation = await Invitation.findOneAndUpdate(
-        { tokenHash: hashOpaqueToken(token), consumedAt: null, revokedAt: null, expiresAt: { $gt: new Date() } },
+        { ...filter, expiresAt: { $gt: new Date() } },
         { $set: { consumedAt: new Date() } }, { returnDocument: 'after', session },
       );
       if (!invitation) throw new ApiError(400, 'Invitation is invalid or expired');
       if (!await Organization.exists({ _id: invitation.organizationId, status: 'ACTIVE' }).session(session)) {
         throw new ApiError(400, 'Invitation is invalid or expired');
       }
+      const role = invitation.purpose === 'owner' ? 'OWNER' : 'CUSTOMER';
+      const emailVerified = invitation.email ? { emailVerifiedAt: new Date() } : {};
       let customer;
       if (invitation.customerId) {
         if (!invitation.email && !invitation.phone) throw new ApiError(400, 'Invitation is invalid or expired');
         customer = await User.findOneAndUpdate(
-          { _id: invitation.customerId, organizationId: invitation.organizationId, ...(invitation.email ? { email: invitation.email } : { email: { $exists: false }, phone: invitation.phone }), role: 'CUSTOMER', status: 'INVITED' },
-          { $set: { passwordHash, status: 'ACTIVE' } }, { returnDocument: 'after', session },
+          { _id: invitation.customerId, organizationId: invitation.organizationId, ...(invitation.email ? { email: invitation.email } : { email: { $in: [null, ''] }, phone: invitation.phone }), role, status: 'INVITED' },
+          { $set: { passwordHash, status: 'ACTIVE', ...emailVerified } }, { returnDocument: 'after', session },
         );
         if (!customer) throw new ApiError(400, 'Invitation is invalid or expired');
       } else {
         if (!invitation.email) throw new ApiError(400, 'Invitation is invalid or expired');
         [customer] = await User.create([{
           organizationId: invitation.organizationId, email: invitation.email, name: invitation.name,
-          passwordHash, role: 'CUSTOMER', status: 'ACTIVE', authVersion: 0,
+          passwordHash, role: 'CUSTOMER', status: 'ACTIVE', authVersion: 0, ...emailVerified,
         }], { session });
       }
       await audit('invitation.activated', String(invitation.organizationId), String(customer._id), String(invitation._id), session);
-      await AuditLog.create([{ event: 'customer.activated', organizationId: invitation.organizationId, actorId: customer._id, actorName: customer.name, targetId: String(customer._id), correlationId: crypto.randomUUID() }], { session });
+      await AuditLog.create([{ event: role === 'OWNER' ? 'owner.activated' : 'customer.activated', organizationId: invitation.organizationId, actorId: customer._id, actorName: customer.name, targetId: String(customer._id), correlationId: crypto.randomUUID() }], { session });
     });
   } catch (error) {
     if (duplicateKey(error)) throw new ApiError(400, 'Invitation is invalid or expired');
@@ -357,39 +430,80 @@ export async function activateInvitation(token: string, password: string) {
 }
 
 export async function requestPasswordReset(organizationSlug: string, email: string) {
-  await enforceAccountLimit(`reset:${organizationSlug}:${email}`, 5);
+  try { await enforceAccountLimit(`reset:${organizationSlug}:${email}`, 5); }
+  catch (error) { if (error instanceof ApiError && error.status === 429) return; throw error; }
+  if (env.DELIVERY_MODE === 'disabled') return;
+  if (env.DELIVERY_MODE === 'resend') {
+    await enqueueRecoveryRequest('request-password-reset', organizationSlug, email);
+    return;
+  }
   const token = createOpaqueToken();
-  const organization = await Organization.findOne({ slug: organizationSlug, status: 'ACTIVE' });
-  const user = organization && await User.findOne({ organizationId: organization._id, email, status: 'ACTIVE' });
-  if (!organization || !user || env.DELIVERY_MODE !== 'file') return;
-  const reset = await PasswordReset.create({
-    organizationId: organization._id, userId: user._id, tokenHash: hashOpaqueToken(token),
-    authVersion: user.authVersion,
-    expiresAt: new Date(Date.now() + env.PASSWORD_RESET_TTL_MINUTES * 60 * 1000),
-  });
-  try {
-    await deliverDevelopmentLink('password-reset', email, String(organization._id), token);
-    await audit('password_reset.requested', String(organization._id), undefined, String(user._id));
-  } catch {
-    await PasswordReset.deleteOne({ _id: reset._id });
-    await audit('password_reset.delivery_failed', String(organization._id), undefined, String(user._id));
+  const result = await transaction(session => createEmailReset(organizationSlug, email, session, token));
+  if (!result) return;
+  try { await deliverDevelopmentLink('password-reset', email, result.organizationId, token); }
+  catch {
+    await PasswordReset.deleteOne({ _id: result.id, organizationId: result.organizationId });
+    await audit('password_reset.delivery_failed', result.organizationId, undefined, result.userId);
   }
 }
 
+export async function createEmailReset(organizationSlug: string, email: string, session: ClientSession, token = createOpaqueToken()) {
+  const tokenHash = hashOpaqueToken(token);
+  const expiresAt = new Date(Date.now() + env.PASSWORD_RESET_TTL_MINUTES * 60000);
+  const organization = await Organization.findOne({ slug: organizationSlug, status: 'ACTIVE' }).session(session);
+  const user = organization && await User.findOne({ organizationId: organization._id, email, status: 'ACTIVE',
+    ...(env.NODE_ENV === 'production' ? { emailVerifiedAt: { $type: 'date' } } : {}) }).session(session);
+  if (!organization || !user) return;
+  const [reset] = await PasswordReset.create([{ organizationId: organization._id, userId: user._id,
+    tokenHash, authVersion: user.authVersion, expiresAt, purpose: 'email' }], { session });
+  if (env.DELIVERY_MODE === 'resend') await enqueueAccountEmail('password-reset', String(organization._id), String(reset._id), email, token, tokenHash, expiresAt, session);
+  await audit('password_reset.requested', organization._id, undefined, user._id, session);
+  return { id: reset._id, organizationId: String(organization._id), userId: String(user._id) };
+}
+
+export async function issuePhoneRecovery(organizationId: string, actorId: string, customerId: string) {
+  await enforceAccountLimit(`phone-recovery-owner:${organizationId}:${actorId}`, 20, 3600000);
+  await enforceAccountLimit(`phone-recovery:${organizationId}:${customerId}`, 3, 3600000);
+  const token = createOpaqueToken();
+  const expiresAt = new Date(Date.now() + 15 * 60000);
+  await transaction(async session => {
+    const actor = await User.exists({ _id: actorId, organizationId, role: 'OWNER', status: 'ACTIVE' }).session(session);
+    if (!actor) throw new ApiError(403, 'Forbidden');
+    const customer = await User.findOneAndUpdate({ _id: customerId, organizationId, role: 'CUSTOMER',
+      status: 'ACTIVE', email: { $in: [null, ''] }, phone: { $type: 'string', $ne: '' } },
+      { $inc: { invitationRevision: 1 } }, { session, returnDocument: 'after' });
+    if (!customer?.phone || !normalizePakistanPhone(customer.phone)) throw new ApiError(404, 'Active phone-only customer not found');
+    await PasswordReset.updateMany({ userId: customerId, organizationId, purpose: 'phone', consumedAt: null },
+      { $set: { consumedAt: new Date() } }, { session });
+    await PasswordReset.create([{ organizationId, userId: customerId, authVersion: customer.authVersion,
+      purpose: 'phone', phone: customer.phone, tokenHash: hashOpaqueToken(token), expiresAt }], { session });
+    await audit('customer.phone_recovery_identity_confirmed', organizationId, actorId, customerId, session);
+  });
+  return { token, expiresAt };
+}
+
 export async function resetPassword(token: string, password: string) {
+  const tokenHash = hashOpaqueToken(token);
+  await enforceAccountLimit('reset-token:' + tokenHash, 8);
+  const filter = { tokenHash, consumedAt: null, expiresAt: { $gt: new Date() },
+    ...(env.NODE_ENV === 'production' ? { purpose: { $in: ['email', 'phone', 'owner-recovery'] } } : {}) };
+  if (!await PasswordReset.exists(filter)) throw new ApiError(400, 'Reset link is invalid or expired');
   const passwordHash = await hashPassword(password);
   await transaction(async (session) => {
     const reset = await PasswordReset.findOneAndUpdate(
-      { tokenHash: hashOpaqueToken(token), consumedAt: null, expiresAt: { $gt: new Date() } },
+      { ...filter, expiresAt: { $gt: new Date() } },
       { $set: { consumedAt: new Date() } }, { returnDocument: 'after', session },
-    );
+    ).select('+phone');
     if (!reset || !await Organization.exists({ _id: reset.organizationId, status: 'ACTIVE' }).session(session)) {
       throw new ApiError(400, 'Reset link is invalid or expired');
     }
-    const resettingUser = await User.findOne({ _id: reset.userId, organizationId: reset.organizationId, status: 'ACTIVE', authVersion: reset.authVersion }).session(session);
+    const account = { _id: reset.userId, organizationId: reset.organizationId, status: 'ACTIVE' as const, authVersion: reset.authVersion,
+      ...(reset.purpose === 'phone' ? { role: 'CUSTOMER' as const, email: { $in: [null, ''] }, phone: reset.phone } : {}) };
+    if (reset.purpose === 'phone' && !reset.phone) throw new ApiError(400, 'Reset link is invalid or expired');
+    const resettingUser = await User.findOne(account).session(session);
     if (!resettingUser || (resettingUser.role === 'OWNER' && password.length < 12)) throw new ApiError(400, 'Reset link or password is invalid');
     const user = await User.findOneAndUpdate(
-      { _id: reset.userId, organizationId: reset.organizationId, status: 'ACTIVE', authVersion: reset.authVersion },
+      account,
       { $set: { passwordHash }, $inc: { authVersion: 1 } }, { returnDocument: 'after', session },
     );
     if (!user) throw new ApiError(400, 'Reset link is invalid or expired');

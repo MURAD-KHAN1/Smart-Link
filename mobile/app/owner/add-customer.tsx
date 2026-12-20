@@ -23,7 +23,7 @@ const schema = z.object({
   city: z.string().trim().max(100),
   installationDate: z.union([z.literal(''), z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD.').refine((v) => !Number.isNaN(Date.parse(v)) && new Date(v).toISOString().slice(0, 10) === v, 'Enter a valid date.')]),
   notes: z.string().trim().max(1000),
-  initialPassword: z.string().min(8, 'Use at least 8 characters.').max(128),
+  initialPassword: z.union([z.literal(''), z.string().min(8, 'Use at least 8 characters.').max(128)]),
   confirmPassword: z.string().max(128),
 });
 type FormValues = z.input<typeof schema>;
@@ -32,6 +32,7 @@ export default function AddCustomer() {
   const router = useRouter();
   const auth = useAuth();
   const cache = useQueryClient();
+  const verifiedDelivery = auth.user?.verifiedAccountDelivery === true;
   const entrance = useRef(new Animated.Value(0)).current;
   const [error, setError] = useState(''); const [generating, setGenerating] = useState(false);
   const [packages, setPackages] = useState<{ id: string; name: string; monthlyPaisa: number; durationDays: number }[]>([]); const [packageId, setPackageId] = useState<string | null>(null); const [packageDate, setPackageDate] = useState(''); const [packageError, setPackageError] = useState('');
@@ -59,8 +60,9 @@ export default function AddCustomer() {
     setError('');
     setExistingCustomer(false);
     const { initialPassword, confirmPassword, city, installationDate, ...fields } = values;
-    const details = { ...fields, initialPassword, ...(city ? { city } : {}), ...(installationDate ? { installationDate } : {}) };
-    if (initialPassword !== confirmPassword) { form.setError('confirmPassword', { message: 'Passwords must match.' }); return; }
+    if (!verifiedDelivery && !initialPassword) { form.setError('initialPassword', { message: 'Use at least 8 characters.' }); return; }
+    const details = { ...fields, ...(verifiedDelivery ? {} : { initialPassword }), ...(city ? { city } : {}), ...(installationDate ? { installationDate } : {}) };
+    if (!verifiedDelivery && initialPassword !== confirmPassword) { form.setError('confirmPassword', { message: 'Passwords must match.' }); return; }
     let activationAt: string | undefined;
     if (packageId) { try { activationAt = activationDate(packageDate); } catch { setError('Enter a valid package activation date in YYYY-MM-DD format.'); return; } }
     submissionInProgress.current = true;
@@ -111,7 +113,7 @@ export default function AddCustomer() {
               <View style={{ alignItems: 'center', gap: 10, paddingVertical: 10 }}><Ionicons name="checkmark-circle" color="#10B981" size={48} /><Text accessibilityRole="header" style={{ color: t.text, fontWeight: '800', fontSize: 21 }}>Customer added</Text><Text style={{ color: t.muted, textAlign: 'center', lineHeight: 21 }}>{result.status === 'ACTIVE' ? 'The customer can sign in with their password.' : 'The customer record has been saved with activation pending.'}</Text></View>
               {!!assignmentNotice && <Notice>{assignmentNotice}</Notice>}
               {!assignmentNotice && result.subscription && <Notice success>{'Package assigned: ' + result.subscription.packageName}</Notice>}
-              {!!photoError && <Notice>{photoError}</Notice>}<Notice success={result.status === 'ACTIVE' || result.delivery === 'private_outbox'}>{result.status === 'ACTIVE' ? 'Share the password privately with the customer.' : result.delivery === 'private_outbox' ? 'The development invitation was saved to the private outbox. It was not emailed.' : result.delivery === 'not_applicable' ? 'Account activation is pending. Create an invitation from the customer list.' : 'The customer was saved, but invitation delivery is unavailable.'}</Notice>
+              {!!photoError && <Notice>{photoError}</Notice>}<Notice success={result.status === 'ACTIVE' || (result.delivery === 'private_outbox' || result.delivery === 'pending')}>{result.status === 'ACTIVE' ? 'Share the password privately with the customer.' : result.delivery === 'private_outbox' ? 'The development invitation was saved to the private outbox. It was not emailed.' : result.delivery === 'pending' ? 'The activation email is queued.' : result.delivery === 'not_applicable' ? 'Open the customer profile to issue an in-person activation code.' : 'The customer was saved, but invitation delivery is unavailable.'}</Notice>
               <Button secondary onPress={() => router.replace({ pathname: '/owner/customer-profile', params: { id: result.customerId } })}>View customer and subscription</Button>
               <Button onPress={() => { if (router.canGoBack()) router.back(); else router.replace('/owner/dashboard'); }}>Done</Button>
               <Button secondary onPress={() => { setResult(null); setPhotoError(''); setAssignmentNotice(''); }}>Add another customer</Button>
@@ -123,7 +125,7 @@ export default function AddCustomer() {
               <Field control={form.control} name="city" label="City (optional)" autoCapitalize="words" editable={!form.formState.isSubmitting} />
               <Field control={form.control} name="installationDate" label="Installation date (optional)" placeholder="YYYY-MM-DD" editable={!form.formState.isSubmitting} /><Field control={form.control} name="notes" label="Additional notes (optional)" multiline maxLength={1000} editable={!form.formState.isSubmitting} /><Button secondary onPress={() => { void selectPhoto(); }}>{photo ? 'Change profile picture' : 'Add profile picture (optional)'}</Button>{photo && <Button secondary onPress={() => setPhoto(null)}>Remove selected picture</Button>}
               <Text style={{ color: t.text, fontWeight: '800' }}>Internet package (optional)</Text>{!!packageError && <><Notice>{packageError}</Notice><Button secondary onPress={loadPackages}>Retry loading packages</Button></>}<Pressable onPress={() => setPackageId(null)} style={{ padding: 12, borderRadius: 12, backgroundColor: packageId ? t.inset : t.accent }}><Text style={{ color: packageId ? t.text : '#fff', fontWeight: '700' }}>No package</Text></Pressable>{packages.map((pkg) => <Pressable key={pkg.id} onPress={() => { setPackageId(pkg.id); if (!packageDate) setPackageDate(karachiDate()); }} style={{ padding: 12, borderRadius: 12, backgroundColor: packageId === pkg.id ? t.accent : t.inset }}><Text style={{ color: packageId === pkg.id ? '#fff' : t.text, fontWeight: '700' }}>{pkg.name} | PKR {(pkg.monthlyPaisa / 100).toFixed(2)} | {pkg.durationDays} days</Text></Pressable>)}{packageId && <TextInput accessibilityLabel="Package activation date" value={packageDate} onChangeText={setPackageDate} placeholder="Activation date YYYY-MM-DD" placeholderTextColor={t.muted} style={{ color: t.text, backgroundColor: t.background, borderWidth: 1, borderColor: t.border, borderRadius: 12, padding: 12 }} />}
-              <Field control={form.control} name="initialPassword" label="Password" placeholder="At least 8 characters" password autoComplete="off" editable={!form.formState.isSubmitting} /><Field control={form.control} name="confirmPassword" label="Confirm password" placeholder="Enter it again" password autoComplete="off" editable={!form.formState.isSubmitting} /><Button secondary loading={generating} onPress={() => { void generatePassword(); }}>Generate secure password</Button><Text style={{ color: t.muted, fontSize: 12, lineHeight: 19 }}>Save and share this password privately before creating the customer. It will not be shown again.</Text>
+              {!verifiedDelivery && <><Field control={form.control} name="initialPassword" label="Password" placeholder="At least 8 characters" password autoComplete="off" editable={!form.formState.isSubmitting} /><Field control={form.control} name="confirmPassword" label="Confirm password" placeholder="Enter it again" password autoComplete="off" editable={!form.formState.isSubmitting} /><Button secondary loading={generating} onPress={() => { void generatePassword(); }}>Generate secure password</Button><Text style={{ color: t.muted, fontSize: 12, lineHeight: 19 }}>Save and share this password privately before creating the customer. It will not be shown again.</Text></>}
               <Notice>{error}</Notice>
               {existingCustomer && <Button secondary onPress={() => router.replace('/owner/customers')}>Find existing customer</Button>}
               <Button icon="person-add-outline" loading={form.formState.isSubmitting} onPress={() => { void submit(); }}>Create customer</Button>

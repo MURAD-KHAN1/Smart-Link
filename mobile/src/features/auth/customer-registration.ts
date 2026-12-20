@@ -5,7 +5,7 @@ type CustomerDetails = { name: string; phone: string; email?: string; city?: str
 export type CustomerResult = {
   customerId: string;
   status: 'INVITED' | 'ACTIVE';
-  delivery: 'private_outbox' | 'unavailable' | 'not_applicable';
+  delivery: 'pending' | 'private_outbox' | 'unavailable' | 'not_applicable';
   subscription?: Assignment | null;
 };
 

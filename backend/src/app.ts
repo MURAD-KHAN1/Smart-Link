@@ -4,6 +4,7 @@ import cors from 'cors';
 import rateLimit from 'express-rate-limit';
 import pinoHttp from 'pino-http';
 import { corsOrigins, env } from './config/env.js';
+import { databaseReady } from './config/database.js';
 import { authRouter } from './routes/auth.js';
 import { accountsRouter } from './routes/accounts.js';
 import { subscriptionsRouter } from './routes/subscriptions.js';
@@ -28,6 +29,11 @@ export function createApp() {
     },
     redact: { paths: ['req.headers', 'req.body', 'res.headers', 'err.message', 'err.stack'], remove: true },
   }));
+  // Render's internal probe may use HTTP. This endpoint exposes only readiness.
+  app.get('/ready', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    return await databaseReady() ? res.json({ status: 'ready' }) : res.status(503).json({ status: 'unavailable' });
+  });
   app.use((req, _res, next) => {
     if (env.HTTPS_ENFORCED === 'true' && !req.secure) return next(new ApiError(400, 'HTTPS required'));
     next();

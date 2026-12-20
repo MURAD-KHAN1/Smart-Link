@@ -314,3 +314,25 @@ test('unexpected service response during restore cannot leave an indefinite load
   assert.equal(secure.value, 'refresh-saved');
 });
 
+
+test('MFA re-verification retries the original action once without rotating credentials', async () => {
+  const secure = storage();
+  const calls = [];
+  const manager = new SessionManager(async (path, options) => {
+    calls.push([path, options]);
+    if (path === '/auth/login') return bundle('1', 'OWNER');
+    if (path === '/auth/mfa/challenge') return { challengeToken: 'test-challenge' };
+    if (path === '/auth/mfa/step-up/verify') return;
+    if (calls.length === 2) throw Object.assign(new Error('Fresh MFA required'), { status: 403, code: 'MFA_REAUTH_REQUIRED' });
+    return { ok: true };
+  }, secure);
+  await manager.login('example-isp', 'person@example.test', 'passphrase');
+  manager.requestMfaVerification = async () => {
+    const { challengeToken } = await manager.authenticated('/auth/mfa/challenge', { body: {} });
+    await manager.authenticated('/auth/mfa/step-up/verify', { body: { challengeToken, code: '123456' } });
+  };
+  const options = { body: { identityConfirmed: true } };
+  assert.deepEqual(await manager.authenticated('/auth/customers/1/phone-recovery', options), { ok: true });
+  assert.deepEqual(calls[1], calls[4]);
+  assert.equal(secure.value, 'refresh-1');
+});

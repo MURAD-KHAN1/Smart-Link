@@ -12,6 +12,8 @@
                     "typecheck":  "tsc -p tsconfig.json --noEmit",
                     "setup:dev":  "tsx scripts/setup-dev.ts",
                     "db:dev":  "tsx scripts/dev-db.ts",
+                    "verify:delivery": "node dist/scripts/verify-delivery.js",
+                    "provision:owner:production": "node dist/scripts/provision-owner-production.js",
                     "provision:owner":  "tsx scripts/provision-owner.ts",
                     "test:unit":  "vitest run tests/auth.test.ts --reporter=verbose",
                     "test:integration":  "vitest run tests/integration.test.ts --reporter=verbose",

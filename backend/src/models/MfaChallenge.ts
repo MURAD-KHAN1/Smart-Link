@@ -4,6 +4,7 @@ const mfaChallengeSchema = new Schema({
   userId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
   organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true },
   tokenHash: { type: String, required: true, unique: true, select: false },
+  stepUpSessionId: { type: Schema.Types.ObjectId, ref: 'Session' },
   authVersion: { type: Number, required: true },
   enrollmentRequired: { type: Boolean, required: true },
   pendingSecretEncrypted: { type: String, select: false },

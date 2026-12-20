@@ -5,6 +5,8 @@ const passwordResetSchema = new Schema({
   userId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
   tokenHash: { type: String, required: true, unique: true, select: false },
   authVersion: { type: Number, required: true },
+  purpose: { type: String, enum: ['email', 'phone', 'owner-recovery'] },
+  phone: { type: String, select: false },
   expiresAt: { type: Date, required: true },
   consumedAt: { type: Date, default: null },
 }, { timestamps: true });

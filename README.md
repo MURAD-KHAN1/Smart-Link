@@ -128,3 +128,5 @@ Read [the implementation report](docs/IMPLEMENTATION-REPORT.md) for executed res
 - [Roadmap](docs/ROADMAP.md)
 
 No repository was pushed, service deployed, paid resource created, or real customer/payment data used.
+
+For approved hosting and account setup, see the [Render production runbook](docs/RENDER.md).

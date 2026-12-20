@@ -1,0 +1,49 @@
+services:
+  - type: web
+    name: smart-link-api
+    runtime: node
+    rootDir: backend
+    # This no-charge configuration is for approved smoke testing only.
+    # An always-on service is required for timely delivery retries in production.
+    plan: free
+    autoDeployTrigger: "off"
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /ready
+    envVars:
+      - key: NODE_VERSION
+        value: "24.21.0"
+      - key: NODE_ENV
+        value: production
+      - key: BIND_HOST
+        value: 0.0.0.0
+      - key: HTTPS_ENFORCED
+        value: "true"
+      - key: TRUST_PROXY_HOPS
+        sync: false
+      - key: DELIVERY_MODE
+        value: resend
+      - key: OWNER_EMAIL_PROVIDER
+        value: resend
+      - key: MONGODB_URI
+        sync: false
+      - key: JWT_ACCESS_SECRET
+        sync: false
+      - key: MFA_ENCRYPTION_KEY
+        sync: false
+      - key: DELIVERY_ENCRYPTION_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: APP_LINK_BASE_URL
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: DELIVERY_VERIFICATION_INBOX
+        sync: false
+      - key: DELIVERY_VERIFICATION_RECEIPT
+        sync: false
+      - key: PRODUCTION_RELEASE_APPROVED
+        sync: false

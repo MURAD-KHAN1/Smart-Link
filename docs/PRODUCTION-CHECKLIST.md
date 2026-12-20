@@ -1,11 +1,12 @@
 # Production Checklist
 
-Production release is blocked. `NODE_ENV=production` deliberately rejects startup because verified invitation/password-reset delivery is not implemented. This checklist records remaining work; completed authentication features do not establish production readiness. Do not remove the startup gate merely to deploy the development outbox.
+Production startup requires validated HTTPS and MongoDB TLS settings, proof of delivery to a controlled inbox, and operator release approval. Follow the [Render runbook](RENDER.md) before approving a release.
 
 ## Identity and delivery blockers
 
-- [ ] Implement and verify a real invitation/reset delivery adapter and asynchronous queue, including authenticated sender configuration, delivery failures, retry/idempotency policy, recipient privacy, link expiry, and abuse controls. Preserve the same forgot-password response and remove the current development inline-delivery timing distinction.
-- [ ] Define controlled production organization/owner provisioning. The current owner command is development-only; public owner registration is not implemented.
+- [x] Implement transactional Resend delivery for invitation, verification, password reset, owner activation and owner recovery. Add bounded retries, expiration, privacy controls and shared rate limits.
+- [x] Add operator-only owner provisioning, phone-only in-person activation and recovery, and session-bound TOTP re-verification.
+- [ ] Verify real inbox delivery and link handling with the intended Resend sender, provider key and HTTPS account site. Record the protected receipt and evidence before enabling production.
 - [ ] Define and test operator-assisted recovery for loss of both an owner's TOTP authenticator and all recovery codes: identity verification, approvals, secure reenrollment, session/challenge invalidation, and audit evidence. Password reset must not silently bypass MFA.
 - [ ] Exercise enrollment, code replay rejection across challenges, recovery-code single use, invitation reissue/revocation, reset expiry, and account/organization disablement on real devices and deployment infrastructure.
 
