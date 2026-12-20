@@ -11,11 +11,13 @@ export class ApiError extends Error {
   }
 }
 
+export const classroomBuild = process.env.EXPO_PUBLIC_CLASSROOM_DEMO === 'true';
 const localApiUrl = 'http://localhost:4000/api';
 const browser = typeof window !== 'undefined' && typeof window.document !== 'undefined';
 const localBrowser = browser && __DEV__ && ['localhost', '127.0.0.1'].includes(window.location.hostname);
 // A dedicated web endpoint overrides the loopback default without changing Expo Go's LAN endpoint.
-const configuredUrl = (browser ? process.env.EXPO_PUBLIC_WEB_API_URL : undefined)
+const configuredUrl = classroomBuild ? process.env.EXPO_PUBLIC_API_URL ?? ''
+  : (browser ? process.env.EXPO_PUBLIC_WEB_API_URL : undefined)
   ?? (localBrowser ? localApiUrl : process.env.EXPO_PUBLIC_API_URL ?? localApiUrl);
 const knownErrors = new Map([
   ['PACKAGE_UNAVAILABLE', { status: 404, message: 'The selected package is unavailable. Choose an active package and retry.' }],
@@ -31,12 +33,17 @@ const knownErrors = new Map([
   ['PROOF_ADJUSTMENT_REQUIRED', { status: 400, message: 'Explain why the verified amount differs from the amount submitted.' }],
 ]);
 function apiBase() {
-  const url = new URL(configuredUrl);
+  let url: URL;
+  try { url = new URL(configuredUrl); }
+  catch { throw new ApiError('The API address is invalid. Check EXPO_PUBLIC_API_URL.', 0, 'CONFIGURATION'); }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new ApiError('The API address is invalid. Check EXPO_PUBLIC_API_URL.', 0, 'CONFIGURATION');
   }
-  if (!__DEV__ && url.protocol !== 'https:') {
+  if ((!__DEV__ || classroomBuild) && url.protocol !== 'https:') {
     throw new ApiError('A secure HTTPS API address is required for this build.', 0, 'CONFIGURATION');
+  }
+  if (classroomBuild && !['/api', '/api/'].includes(url.pathname)) {
+    throw new ApiError('The classroom API address must end in /api.', 0, 'CONFIGURATION');
   }
   return configuredUrl.replace(/\/$/, '');
 }
@@ -65,7 +72,7 @@ export const request: ApiRequest = async <T>(path: string, options: RequestOptio
       let code = 'REQUEST_FAILED';
       if ([400, 403, 404, 409].includes(response.status)) {
         const body = await response.json().catch(() => null);
-        if (response.status === 403 && body?.code === 'PASSWORD_REAUTH_REQUIRED') code = 'PASSWORD_REAUTH_REQUIRED';
+        if (response.status === 403 && ['PASSWORD_REAUTH_REQUIRED', 'MFA_REAUTH_REQUIRED'].includes(body?.code)) code = body.code;
         const knownError = knownErrors.get(body?.code);
         if (knownError?.status === response.status) {
           throw new ApiError(knownError.message, response.status, body.code);

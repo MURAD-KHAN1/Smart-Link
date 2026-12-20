@@ -4,6 +4,8 @@ import cors from 'cors';
 import rateLimit from 'express-rate-limit';
 import pinoHttp from 'pino-http';
 import { corsOrigins, env } from './config/env.js';
+import { classroomOpen } from './config/classroom.js';
+import { restrictClassroomApi } from './middleware/classroom.js';
 import { databaseReady } from './config/database.js';
 import { authRouter } from './routes/auth.js';
 import { accountsRouter } from './routes/accounts.js';
@@ -32,12 +34,15 @@ export function createApp() {
   // Render's internal probe may use HTTP. This endpoint exposes only readiness.
   app.get('/ready', async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    return await databaseReady() ? res.json({ status: 'ready' }) : res.status(503).json({ status: 'unavailable' });
+    return classroomOpen() && await databaseReady() ? res.json({ status: 'ready' }) : res.status(503).json({ status: 'unavailable' });
   });
   app.use((req, _res, next) => {
     if (env.HTTPS_ENFORCED === 'true' && !req.secure) return next(new ApiError(400, 'HTTPS required'));
     next();
   });
+  if (env.NODE_ENV === 'demo') {
+    app.use('/api', (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); }, restrictClassroomApi);
+  }
   // Per-process burst protection plus a persistent shared limiter below.
   app.use('/api', rateLimit({ windowMs: 60000, limit: 300, standardHeaders: 'draft-8', legacyHeaders: false,
     message: { error: 'Too many requests. Try again later.' } }));

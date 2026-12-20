@@ -1,19 +1,24 @@
 ﻿import mongoose from 'mongoose';
+import { checkClassroomDatabase } from './classroom.js';
 import { env } from './env.js';
 
 export async function connectDatabase() {
-  await mongoose.connect(env.MONGODB_URI, { serverSelectionTimeoutMS: 10000, autoIndex: false });
+  await mongoose.connect(env.MONGODB_URI, {
+    serverSelectionTimeoutMS: 10000, autoIndex: false,
+    ...(env.NODE_ENV === 'demo' ? { dbName: 'wifi_app_demo' } : {}),
+  });
   const hello = await mongoose.connection.db!.admin().command({ hello: 1 });
   if ((!hello.setName && hello.msg !== 'isdbgrid') || hello.logicalSessionTimeoutMinutes == null) {
     await mongoose.disconnect();
     throw new Error('MongoDB replica set is required for authentication transactions');
   }
-  if (env.NODE_ENV === 'production') {
+  if (env.NODE_ENV === 'production' || env.NODE_ENV === 'demo') {
     const status = await mongoose.connection.db!.command({ connectionStatus: 1 }, { timeoutMS: 5000 });
     if (!status.authInfo?.authenticatedUsers?.length) {
       await mongoose.disconnect();
-      throw new Error('Production MongoDB requires an authenticated database principal');
+      throw new Error(env.NODE_ENV === 'demo' ? 'Classroom MongoDB requires an authenticated database principal' : 'Production MongoDB requires an authenticated database principal');
     }
+    if (env.NODE_ENV === 'demo') await checkClassroomDatabase(mongoose.connection.db!);
     // Prove this credential can run a write transaction without committing any data.
     const probe = mongoose.connection.db!.collection('accountdeliveries');
     const session = await mongoose.startSession();

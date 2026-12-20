@@ -5,7 +5,7 @@ import { env } from '../config/env.js';
 import { Session } from '../models/Session.js';
 import { User } from '../models/User.js';
 import { Organization } from '../models/Organization.js';
-import { requiresLoginMfa } from '../services/security.js';
+import { hostedMfaRequired, requiresLoginMfa } from '../services/security.js';
 
 export type AuthIdentity = {
   sub: string;
@@ -83,12 +83,12 @@ export function requireRole(...roles: AuthIdentity['role'][]) {
 }
 
 export function requireSensitiveRead(req: Request, res: Response, next: NextFunction) {
-  return env.NODE_ENV === 'production' ? requireFreshMfa(req, res, next) : next();
+  return hostedMfaRequired() ? requireFreshMfa(req, res, next) : next();
 }
 
 /** Sensitive routes require a recent verification stored on the live server-side session. */
 export function requireFreshMfa(req: Request, res: Response, next: NextFunction) {
-  if (env.NODE_ENV !== 'production') {
+  if (!hostedMfaRequired()) {
     const verifiedAt = req.auth?.passwordVerifiedAt?.getTime();
     if (!verifiedAt || verifiedAt > Date.now() || verifiedAt < Date.now() - env.MFA_CHALLENGE_TTL_SECONDS * 1000) return res.status(403).json({ error: 'Fresh password verification required', code: 'PASSWORD_REAUTH_REQUIRED' });
     return next();

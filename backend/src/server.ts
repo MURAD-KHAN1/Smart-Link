@@ -12,6 +12,7 @@ import { startFinanceScheduler } from './services/financeScheduler.js';
 
 async function start() {
   assertProductionDelivery();
+  if (env.NODE_ENV === 'demo') throw new Error('Use the separate classroom startup command');
   await connectDatabase();
   const server = createServer(createApp());
   const listening = once(server, 'listening');
@@ -32,7 +33,7 @@ async function start() {
   process.once('SIGTERM', shutdown);
 }
 start().catch((error: NodeJS.ErrnoException) => {
-  const safeMessage = error.message?.startsWith('Production release blocked:') ? error.message : undefined;
+  const safeMessage = env.NODE_ENV === 'demo' || error.message?.startsWith('Production release blocked:') ? error.message : undefined;
   console.error(error.code === 'EADDRINUSE' ? `Port ${env.PORT} is already in use.`
     : safeMessage ?? 'API startup failed. Check environment, MongoDB TLS, transactions and index permissions.');
   void mongoose.disconnect().finally(() => { process.exitCode = 1; });

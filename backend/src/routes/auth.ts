@@ -5,14 +5,14 @@ import { z } from 'zod';
 import { User } from '../models/User.js';
 import { Session } from '../models/Session.js';
 import { PasswordReset } from '../models/PasswordReset.js';
-import { env } from '../config/env.js';
+import { classroomLoginAllowed } from '../config/classroom.js';
 import { Organization } from '../models/Organization.js';
 import {
   buildSessionResponse, verifyLoginPassword, rotateRefreshToken,
   revokeRefreshToken, revokeAllForUser, serializeUser, hashPassword, verifyPassword,
 } from '../services/authService.js';
 import { createLoginChallenge } from '../services/mfaService.js';
-import { audit, requiresLoginMfa } from '../services/security.js';
+import { audit, hostedMfaRequired, requiresLoginMfa } from '../services/security.js';
 import { enforceAccountLimit } from '../services/rateLimit.js';
 import { normalizePakistanPhone } from '../services/phone.js';
 import { privateImage } from '../services/paymentEvidence.js';
@@ -34,7 +34,8 @@ authRouter.post('/login', async (req, res, next) => {
     const normalizedPhone = input.phone ? normalizePakistanPhone(input.phone)! : undefined;
     const accountKey = crypto.createHash('sha256').update(`${input.organizationSlug}\0${input.email ?? normalizedPhone}`).digest('hex');
     await enforceAccountLimit(`login:${accountKey}`);
-    const organization = await Organization.findOne({ slug: input.organizationSlug });
+    const organization = classroomLoginAllowed(input.organizationSlug, input.email)
+      ? await Organization.findOne({ slug: input.organizationSlug }) : null;
     let user = null;
     if (organization && input.email) user = await User.findOne({ organizationId: organization._id, email: input.email }).select('+passwordHash');
     if (organization && normalizedPhone) {
@@ -52,7 +53,7 @@ authRouter.post('/login', async (req, res, next) => {
     if (requiresLoginMfa(user)) {
       return res.json(await createLoginChallenge(user));
     }
-    const result = await buildSessionResponse(user._id, user.organizationId, false, user.authVersion, env.NODE_ENV !== 'production');
+    const result = await buildSessionResponse(user._id, user.organizationId, false, user.authVersion, !hostedMfaRequired());
     return res.json(result);
   } catch (error) { return next(error); }
 });
@@ -82,7 +83,7 @@ authRouter.post('/change-password', requireAuth, requireRole('CUSTOMER'), async 
 
 authRouter.post('/verify-password', requireAuth, requireRole('OWNER'), async (req, res, next) => {
   try {
-    if (env.NODE_ENV === 'production') return res.status(404).json({ error: 'Not found' });
+    if (hostedMfaRequired()) return res.status(404).json({ error: 'Not found' });
     const { password } = z.object({ password: z.string().min(1).max(1024) }).strict().parse(req.body);
     await enforceAccountLimit('password-reauth:' + req.auth!.sub, 5, 15 * 60000);
     const user = await User.findOne({ _id: req.auth!.sub, organizationId: req.auth!.organizationId, role: 'OWNER', status: 'ACTIVE', authVersion: req.auth!.authVersion }).select('+passwordHash');

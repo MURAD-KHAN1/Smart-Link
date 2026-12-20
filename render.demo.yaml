@@ -1,0 +1,41 @@
+services:
+  - type: web
+    name: smart-link-classroom-demo
+    runtime: node
+    plan: free
+    rootDir: backend
+    autoDeployTrigger: "off"
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm run start:demo
+    healthCheckPath: /ready
+    envVars:
+      - key: NODE_VERSION
+        value: "24.21.0"
+      - key: NODE_ENV
+        value: demo
+      - key: BIND_HOST
+        value: 0.0.0.0
+      - key: HTTPS_ENFORCED
+        value: "true"
+      - key: TRUST_PROXY_HOPS
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: MONGODB_URI
+        sync: false
+      - key: JWT_ACCESS_SECRET
+        sync: false
+      - key: MFA_ENCRYPTION_KEY
+        sync: false
+      - key: SESSION_TTL_DAYS
+        value: "1"
+      - key: DELIVERY_MODE
+        value: disabled
+      - key: OWNER_EMAIL_PROVIDER
+        value: disabled
+      - key: DEMO_EXPIRES_AT
+        sync: false
+      - key: DEMO_OWNER_PASSWORD
+        sync: false
+      - key: DEMO_CUSTOMER_PASSWORD
+        sync: false

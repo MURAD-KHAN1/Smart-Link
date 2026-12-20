@@ -130,3 +130,5 @@ Read [the implementation report](docs/IMPLEMENTATION-REPORT.md) for executed res
 No repository was pushed, service deployed, paid resource created, or real customer/payment data used.
 
 For approved hosting and account setup, see the [Render production runbook](docs/RENDER.md).
+
+For a time-limited synthetic classroom session, see the [classroom demo runbook](docs/CLASSROOM-DEMO.md).

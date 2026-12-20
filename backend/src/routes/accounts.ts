@@ -20,6 +20,7 @@ import {
 } from '../services/accountService.js';
 import { createLoginChallenge, enrollMfa, recoverMfa, verifyMfa } from '../services/mfaService.js';
 import { AuditLog } from '../models/AuditLog.js';
+import { hostedMfaRequired } from '../services/security.js';
 import { changeCustomerArchive, changeCustomerBlock } from '../services/customerArchive.js';
 
 export const accountsRouter = Router();
@@ -258,7 +259,7 @@ accountsRouter.post('/mfa/challenge', requireAuth, requireRole('OWNER'), async (
     _id: req.auth!.sub, organizationId: req.auth!.organizationId, role: 'OWNER', status: 'ACTIVE', authVersion: req.auth!.authVersion,
   });
   if (!user) throw new ApiError(401, 'Authentication required');
-  if (env.NODE_ENV !== 'production' && !user.mfaEnabled) {
+  if (!hostedMfaRequired() && !user.mfaEnabled) {
     return res.json({ ...await createLoginChallenge(user), stepUp: true });
   }
   return res.json(await createLoginChallenge(user, req.auth!.sid));

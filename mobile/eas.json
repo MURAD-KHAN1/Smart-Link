@@ -1,0 +1,14 @@
+{
+  "build": {
+    "classroom-demo": {
+      "distribution": "internal",
+      "environment": "preview",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_CLASSROOM_DEMO": "true"
+      }
+    }
+  }
+}

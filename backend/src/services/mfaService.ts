@@ -11,7 +11,7 @@ import { Session } from '../models/Session.js';
 import { buildSessionResponse } from './authService.js';
 import { hashOpaqueToken } from './accountService.js';
 import { enforceAccountLimit } from './rateLimit.js';
-import { audit } from './security.js';
+import { audit, hostedMfaRequired } from './security.js';
 
 const MAX_CHALLENGE_ATTEMPTS = 5;
 
@@ -90,7 +90,7 @@ export async function verifyMfa(challengeToken: string, code: string, stepUp?: A
     throw invalid();
   }
   const step = verified.timeStep;
-  const recoveryCodes = challenge.enrollmentRequired
+  const recoveryCodes = challenge.enrollmentRequired && env.NODE_ENV !== 'demo'
     ? Array.from({ length: 10 }, () => crypto.randomBytes(16).toString('hex').match(/.{4}/g)!.join('-'))
     : undefined;
   const session = await mongoose.startSession();
@@ -106,7 +106,7 @@ export async function verifyMfa(challengeToken: string, code: string, stepUp?: A
         ? await User.findOneAndUpdate(
           { _id: user._id, organizationId: user.organizationId, authVersion: user.authVersion, status: 'ACTIVE', mfaEnabled: false },
           {
-            $set: { mfaEnabled: true, mfaSecretEncrypted: encryptedSecret, mfaLastUsedStep: step, mfaRecoveryCodeHashes: recoveryCodes!.map(hashRecoveryCode) },
+            $set: { mfaEnabled: true, mfaSecretEncrypted: encryptedSecret, mfaLastUsedStep: step, mfaRecoveryCodeHashes: recoveryCodes?.map(hashRecoveryCode) ?? [] },
             $inc: { authVersion: 1 },
           }, { returnDocument: 'after', session },
         )
@@ -119,7 +119,7 @@ export async function verifyMfa(challengeToken: string, code: string, stepUp?: A
         const verifiedAt = new Date();
         const live = await Session.updateOne({ _id: stepUp.sid, userId: user._id, organizationId: user.organizationId,
           authVersion: user.authVersion, revokedAt: null, expiresAt: { $gt: verifiedAt },
-          ...(env.NODE_ENV === 'production' ? { mfaVerified: true } : {}) },
+          ...(hostedMfaRequired() ? { mfaVerified: true } : {}) },
           { $set: { mfaVerified: true, mfaVerifiedAt: verifiedAt } }, { session });
         if (!live.matchedCount) throw new ApiError(401, 'Authentication required');
         await audit('mfa.reverified', user.organizationId, user._id, stepUp.sid, session);

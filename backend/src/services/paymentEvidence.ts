@@ -1,13 +1,35 @@
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import sharp from 'sharp';
+import { env } from '../config/env.js';
 import { ApiError } from '../middleware/error.js';
 import { Payment, PaymentProof, PaymentSettings } from '../models/Finance.js';
 import { referenceKey } from './financeMath.js';
 
 export interface OcrResult { available: boolean; text?: string; failure?: string }
 export interface VerificationProvider { name: string; extract(image: Buffer): Promise<OcrResult> }
+const classroomOcr: VerificationProvider = {
+  name: 'classroom-simulation',
+  async extract() { return { available: false, failure: 'Synthetic proof for classroom review. No funds were transferred.' }; },
+};
+
+export async function classroomProofImage(reference: string, amountPaisa: number) {
+  // Both values are generated or validated by the server. No user-supplied image is involved.
+  const image = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="260">
+    <rect width="640" height="260" fill="#f1f5f9"/>
+    <rect x="20" y="20" width="600" height="220" rx="16" fill="#fff" stroke="#29456b"/>
+    <g fill="#142844" font-size="22" font-family="sans-serif">
+      <text x="50" y="72" font-weight="bold">SMART-LINK CLASSROOM</text>
+      <text x="50" y="120">Simulated payment proof</text>
+      <text x="50" y="164">${reference} | PKR ${(amountPaisa / 100).toFixed(2)}</text>
+      <text x="50" y="207">TRAINING ONLY. NO FUNDS TRANSFERRED.</text>
+    </g>
+  </svg>`;
+  return (await sharp(Buffer.from(image)).png().toBuffer()).toString('base64');
+}
+
 export function localOcrStatus(): Promise<{ available: boolean; provider: string }> {
+  if (env.NODE_ENV === 'demo') return Promise.resolve({ available: false, provider: classroomOcr.name });
   return new Promise(resolve => {
     const child = spawn(process.env.TESSERACT_PATH || 'tesseract', ['--version'], { windowsHide: true, stdio: 'ignore' });
     let done = false;
@@ -62,7 +84,7 @@ export function imageDistance(first: string, second: string) {
   while (value) { count += Number(value & 1n); value >>= 1n; }
   return count;
 }
-export async function screenEvidence(org: string, input: { reference: string; method: 'EASYPAISA' | 'JAZZCASH' | 'BANK' | 'OTHER'; amountPaisa: number; paidAt: string }, image: Awaited<ReturnType<typeof privateImage>>, provider: VerificationProvider = new LocalTesseractProvider()) {
+export async function screenEvidence(org: string, input: { reference: string; method: 'EASYPAISA' | 'JAZZCASH' | 'BANK' | 'OTHER'; amountPaisa: number; paidAt: string }, image: Awaited<ReturnType<typeof privateImage>>, provider: VerificationProvider = env.NODE_ENV === 'demo' ? classroomOcr : new LocalTesseractProvider()) {
   const warnings: string[] = [];
   const reference = referenceKey(input.method, input.reference);
   if (await Payment.exists({ organizationId: org, method: input.method, referenceKey: reference }) || await PaymentProof.exists({ organizationId: org, method: input.method, referenceKey: reference, status: { $ne: 'CANCELLED' } })) warnings.push('Reference already exists in this organization; investigate before crediting');

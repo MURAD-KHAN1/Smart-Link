@@ -2,8 +2,12 @@
 import { env } from '../config/env.js';
 import { AuditLog } from '../models/AuditLog.js';
 
+export function hostedMfaRequired() {
+  return env.NODE_ENV === 'production' || env.NODE_ENV === 'demo';
+}
+
 export function requiresLoginMfa(user: { role: string; mfaEnabled?: boolean }) {
-  return env.NODE_ENV === 'production' && (user.role === 'OWNER' || user.mfaEnabled === true);
+  return hostedMfaRequired() && (user.role === 'OWNER' || user.mfaEnabled === true);
 }
 
 export async function audit(event: string, organizationId?: string | Types.ObjectId, actorId?: string | Types.ObjectId, targetId?: string | Types.ObjectId, session?: ClientSession) {

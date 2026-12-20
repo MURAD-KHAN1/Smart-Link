@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { requireAuth, requireFreshMfa, requireRole, requireSensitiveRead } from '../middleware/auth.js';
+import { env } from '../config/env.js';
 import { ApiError } from '../middleware/error.js';
 import { Invoice, Payment, PaymentProof, PaymentSettings, BillingPlan, Notification, FinancialClosing, FinancialAdjustment } from '../models/Finance.js';
 import { Subscription } from '../models/Subscription.js';
@@ -11,7 +12,7 @@ import { Organization } from '../models/Organization.js';
 import { allocateCredit, approveProof, correctPayment, createInvoice, financeAudit, financeTransaction, notify, notifyOwners, reconcileInvoice, recordPayment, requestRenewalInvoice, reversePayment, runBillingCycle } from '../services/financeService.js';
 import { invoiceStatus, MAX_PAISA, referenceKey } from '../services/financeMath.js';
 import { financialReport, csv, textPdf, brandedPdf } from '../services/financeReports.js';
-import { privateImage, screenEvidence, localOcrStatus } from '../services/paymentEvidence.js';
+import { privateImage, screenEvidence, localOcrStatus, classroomProofImage } from '../services/paymentEvidence.js';
 import { enforceAccountLimit } from '../services/rateLimit.js';
 import { AuditLog } from '../models/AuditLog.js';
 import { BusinessProfile } from '../models/BusinessProfile.js';
@@ -40,6 +41,16 @@ const scope = (req: Request, customerId?: string) => ({ organizationId: req.auth
 const safe = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const paymentInput = z.object({ customerId: id, key, amountPaisa: positiveMoney, method: methods, reference: z.string().trim().max(120).optional(), paidAt: date, allocations: z.array(allocation).max(30), allowCredit: z.boolean().default(false), notes: z.string().trim().max(1000).default(''), reason, actualFundsConfirmed: z.literal(true) }).strict();
 const invoiceInput = z.object({ customerId: id, key, includeSubscription: z.boolean().default(true), includeInstallation: z.boolean().default(false), charges: z.array(z.object({ description: z.string().trim().min(2).max(160), amountPaisa: positiveMoney }).strict()).max(20).default([]), fixedDiscountPaisa: money.default(0), discountBps: z.number().int().min(0).max(10000).default(0), dueAt: date, periodStart: date.optional(), notes: z.string().trim().max(1000).default(''), reason }).strict();
+const proofBase = z.object({ invoiceId: id, key, amountPaisa: positiveMoney, paidAt: date }).strict();
+const proofInput = proofBase.extend({ method: proofMethods, reference: z.string().trim().min(3).max(120),
+  image: z.string().max(1400000), notes: z.string().trim().max(1000).default('') });
+async function parseProof(body: unknown) {
+  if (env.NODE_ENV !== 'demo') return proofInput.parse(body);
+  const input = proofBase.parse(body);
+  const reference = 'DEMO-' + crypto.createHash('sha256').update(input.key).digest('hex').slice(0, 16).toUpperCase();
+  return { ...input, method: 'OTHER' as const, reference, image: await classroomProofImage(reference, input.amountPaisa), notes: '' };
+}
+
 const listing = z.object({ customerId: id.optional(), page: z.number().int().min(1).max(10000).default(1), search: z.string().trim().max(80).default(''), status: z.string().max(30).default('ALL'), method: methods.optional(), sort: z.enum(['newest', 'oldest', 'due', 'amount']).default('newest') }).strict();
 
 financeRouter.post('/invoices', ...owner, async (req, res) => {
@@ -119,6 +130,9 @@ financeRouter.post('/invoices/:id/reconcile', ...owner, async (req, res) => {
 });
 financeRouter.post('/payments', ...owner, async (req, res) => {
   const input = paymentInput.parse(req.body);
+  if (env.NODE_ENV === 'demo' && (!['CASH', 'OTHER'].includes(input.method) || input.reference)) {
+    throw new ApiError(400, 'Use a simulated payment method without a real transaction reference');
+  }
   if (new Date(input.paidAt).getTime() > Date.now() + 60000) throw new ApiError(400, 'Payment date cannot be in the future');
   const payment = await financeTransaction(session => recordPayment(session, actor(req), input));
   res.status(201).json({ id: String(payment!._id), receiptNumber: payment!.receiptNumber });
@@ -182,7 +196,7 @@ financeRouter.post('/settings', ...owner, async (req, res) => {
 
 financeRouter.post('/proofs', requireRole('CUSTOMER'), async (req, res) => {
   await enforceAccountLimit('proof:' + req.auth!.organizationId + ':' + req.auth!.sub, 15, 3600000);
-  const input = z.object({ invoiceId: id, key, method: proofMethods, amountPaisa: positiveMoney, reference: z.string().trim().min(3).max(120), paidAt: date, image: z.string().max(1400000), notes: z.string().trim().max(1000).default('') }).strict().parse(req.body);
+  const input = await parseProof(req.body);
   const previous = await PaymentProof.findOne({ ...scope(req), key: input.key }).lean();
   const originalHash = crypto.createHash('sha256').update(Buffer.from(input.image, 'base64')).digest('hex');
   const normalizedReference = referenceKey(input.method, input.reference);

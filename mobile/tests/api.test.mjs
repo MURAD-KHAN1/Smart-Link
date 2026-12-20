@@ -94,3 +94,28 @@ test('Expo web uses its explicitly configured API on loopback without changing t
   }
 });
 
+
+test('MFA re-verification reaches the classroom session manager', async () => {
+  globalThis.fetch = async () => Response.json({ code: 'MFA_REAUTH_REQUIRED' }, { status: 403 });
+  await assert.rejects(request('/auth/packages/list', { body: {} }), error => error.code === 'MFA_REAUTH_REQUIRED');
+});
+
+test('the classroom APK and Expo Go use only the configured HTTPS API', async () => {
+  const oldUrl = process.env.EXPO_PUBLIC_API_URL;
+  process.env.EXPO_PUBLIC_CLASSROOM_DEMO = 'true';
+  try {
+    process.env.EXPO_PUBLIC_API_URL = 'https://classroom.example.test/api';
+    const demo = await import('../src/services/api.ts?classroom=https');
+    globalThis.fetch = async url => {
+      assert.equal(url, 'https://classroom.example.test/api/auth/me');
+      return Response.json({ ok: true });
+    };
+    assert.deepEqual(await demo.request('/auth/me'), { ok: true });
+    process.env.EXPO_PUBLIC_API_URL = 'http://classroom.example.test/api';
+    const cleartext = await import('../src/services/api.ts?classroom=http');
+    await assert.rejects(cleartext.request('/auth/me'), error => error.code === 'CONFIGURATION');
+  } finally {
+    delete process.env.EXPO_PUBLIC_CLASSROOM_DEMO;
+    process.env.EXPO_PUBLIC_API_URL = oldUrl;
+  }
+});
